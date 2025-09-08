@@ -1,0 +1,4 @@
+u8x8_d_futaba_vfd.c:137:9:u8x8_d_gp1287ai_common	32	static
+u8x8_d_futaba_vfd.c:192:9:u8x8_d_futaba_vfd_gp1287ai_256x50	24	static
+u8x8_d_futaba_vfd.c:301:9:u8x8_d_rav4_common	32	static
+u8x8_d_futaba_vfd.c:356:9:u8x8_d_futaba_vfd_rav4_253x63	24	static
