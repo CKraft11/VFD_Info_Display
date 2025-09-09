@@ -5,6 +5,8 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <Preferences.h>  // For NVS storage
+#include <WebServer.h>    // For config portal
 
 // SPI pin definitions for WeAct ESP32-C3 Core Board
 #define MOSI 6   // GPIO6 (VSPI MOSI)
@@ -12,21 +14,22 @@
 #define CS   7   // GPIO7
 #define RESET 20 // GPIO20
 
-// Wi-Fi credentials
-const char* ssid = "YOUR_WIFI_SSID"; // Your Wi-Fi SSID
-const char* password = "YOUR_WIFI_PASSWORD"; // Your Wi-Fi password
-
 // OpenWeatherMap API details
 const char* weatherServer = "api.openweathermap.org";
-const String apiKey = "YOUR_OPENWEATHERMAP_API_KEY"; // One Call API 3.0 key
-String weatherUrl; // Set dynamically after IP geolocation
+String apiKey = "YOUR_OPENWEATHERMAP_API_KEY"; // Default One Call API 3.0 key
+String weatherUrl; // Set dynamically after location setup
 
-// IP Geolocation API (ip-api.com)
-const char* ipApiServer = "ip-api.com";
+// IP Geolocation API (ipapi.co) - Fallback if no ZIP
+const char* ipApiServer = "ipapi.co";
 const String ipApiUrl = "/json/";
 
 // NTP server
 const char* ntpServer = "pool.ntp.org";
+
+// Config portal
+WebServer server(80);
+bool inConfigMode = false;
+Preferences prefs;
 
 // Global variables for weather caching
 String cachedWeatherData = "";
@@ -37,7 +40,17 @@ const unsigned long weatherUpdateInterval = 120000; // 2 minutes in ms
 // Global variable for colon state
 bool colonOn = true;
 
-// Weather icons from UI editor
+// Global variables for city name scrolling
+int cityX = 191; // Starting x-position for city name
+unsigned long phaseStartTime = 0;
+int scrollPhase = 0; // 0: static, 1: scrolling
+int cityWidth = 0; // Will store width of city name
+const unsigned long staticDelay = 5000; // Hold static for 5 seconds
+const unsigned long scrollDelay = 10000; // Scroll for 10 seconds (5s left + 5s right)
+const unsigned long scrollLeftDuration = 5000; // Scroll left for 5 seconds
+const unsigned long cycleTime = staticDelay + scrollDelay; // Total cycle 15 seconds
+
+// Weather icons from UI editor (unchanged)
 static const unsigned char image_arrow_down_bits[] = {0x04,0x04,0x04,0x04,0x15,0x0e,0x04};
 static const unsigned char image_arrow_up_bits[] = {0x04,0x0e,0x15,0x04,0x04,0x04,0x04};
 static const unsigned char image_Temperature_bits[] = {0x00,0x00,0x00,0x00,0x80,0x00,0x40,0x01,0x40,0x01,0x40,0x01,0x40,0x01,0x40,0x01,0x40,0x01,0x20,0x02,0xe0,0x03,0xe0,0x03,0xc0,0x01,0x00,0x00,0x00,0x00,0x00,0x00};
@@ -49,10 +62,53 @@ static const unsigned char image_weather_humidity_white_bits[] = {0x20,0x00,0x20
 static const unsigned char image_weather_sun_bits[] = {0x80,0x00,0x84,0x10,0x08,0x08,0xc0,0x01,0x31,0x46,0x12,0x24,0x08,0x08,0x08,0x08,0x08,0x08,0x12,0x24,0x31,0x46,0xc0,0x01,0x08,0x08,0x84,0x10,0x80,0x00,0x00,0x00};
 static const unsigned char image_weather_wind_bits[] = {0x00,0x00,0x00,0x00,0x00,0x0c,0xc0,0x11,0x20,0x22,0x20,0x22,0x00,0x22,0x00,0x11,0xff,0x4c,0x00,0x00,0xb5,0x41,0x00,0x06,0x00,0x08,0x00,0x08,0x80,0x04,0x00,0x03};
 
-// Initialize U8g2 for GP1287AI VFD
-U8G2_GP1287AI_256X50_F_4W_HW_SPI u8g2(U8G2_R0, CS, U8X8_PIN_NONE, RESET);
+// Initialize U8g2 for GP1287AI VFD with 180-degree rotation
+U8G2_GP1287AI_256X50_F_4W_HW_SPI u8g2(U8G2_R2, CS, U8X8_PIN_NONE, RESET);
+
+// HTML for config page (AP mode)
+const char* apHtmlPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head><title>VFD Clock Setup</title></head>
+<body>
+<h1>Configure WiFi and Location</h1>
+<p>Enter your home WiFi details and optional settings.</p>
+<form action="/save" method="POST">
+  SSID: <input type="text" name="ssid" required><br><br>
+  Password: <input type="password" name="pass" required><br><br>
+  ZIP Code (optional): <input type="text" name="zip" placeholder="e.g., 12345"><br><br>
+  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" placeholder="e.g., 32-char key"><br><br>
+  <input type="submit" value="Save and Reboot">
+</form>
+<p>After saving, the device will reboot and connect to your WiFi.</p>
+</body>
+</html>
+)rawliteral";
+
+// HTML for config page (WiFi mode)
+const char* wifiHtmlPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head><title>VFD Clock Settings</title></head>
+<body>
+<h1>Update Location and API Key</h1>
+<p>Update the ZIP code and/or OpenWeatherMap API key.</p>
+<form action="/save-config" method="POST">
+  ZIP Code (optional): <input type="text" name="zip" placeholder="e.g., 12345"><br><br>
+  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" placeholder="e.g., 32-char key"><br><br>
+  <input type="submit" value="Save and Reboot">
+</form>
+<p>After saving, the device will reboot to apply changes.</p>
+</body>
+</html>
+)rawliteral";
 
 // Function declarations
+void setupConfigPortal();
+void fetchLocationFromZip(String zip);
+void fetchLocationFromIP();
+void displayConfigScreen();
+void displayIpAddress(String ip);
 String getIpLocation();
 String getWeatherData(float lat, float lon);
 void displayWeatherAndTime(String jsonData, String cityName);
@@ -64,102 +120,265 @@ void setup() {
   delay(1000);
   Serial.println("Starting VFD weather and time display...");
 
+  // Initialize NVS
+  prefs.begin("config", false);
+  apiKey = prefs.getString("apiKey", "YOUR_OPENWEATHERMAP_API_KEY"); // Load or use default
+
   // Initialize VFD display
   u8g2.begin();
   u8g2.setFontMode(1);
   u8g2.setBitmapMode(1); // Transparent as per UI editor
 
-  // Connect to Wi-Fi
-  Serial.print("Connecting to Wi-Fi...");
-  WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  // Check for saved WiFi and try to connect
+  String savedSsid = prefs.getString("ssid", "");
+  String savedPass = prefs.getString("pass", "");
+  if (savedSsid.length() > 0 && savedPass.length() > 0) {
+    Serial.print("Trying to connect to saved WiFi: ");
+    Serial.println(savedSsid);
+    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+    unsigned long startAttemptTime = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 15000) { // 15s timeout
+      delay(500);
+      Serial.print(".");
+    }
   }
-  Serial.println("Connected!");
 
-  // Fetch location from IP for lat/lon
-  String ipData = getIpLocation();
-  DynamicJsonDocument ipDoc(512);
-  DeserializationError ipError = deserializeJson(ipDoc, ipData);
-  if (!ipError) {
-    float lat = ipDoc["lat"].as<float>();
-    float lon = ipDoc["lon"].as<float>();
-    cachedCityName = ipDoc["city"].as<String>();
-    
-    // Set weather URL dynamically for One Call API 3.0
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nConnected to WiFi!");
+    Serial.print("IP address: ");
+    String ip = WiFi.localIP().toString();
+    Serial.println(ip);
+
+    // Display IP address for 2 seconds
+    displayIpAddress(ip);
+
+    // Setup config routes for WiFi mode
+    server.on("/config", []() {
+      server.send(200, "text/html", wifiHtmlPage);
+    });
+    server.on("/save-config", HTTP_POST, []() {
+      String zip = server.arg("zip");
+      String newApiKey = server.arg("apiKey");
+      Serial.println("Saving config: ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "default"));
+      prefs.begin("config", false);
+      if (zip.length() > 0) {
+        prefs.putString("zip", zip);
+        prefs.remove("lat");
+        prefs.remove("lon");
+        prefs.remove("city");
+      }
+      if (newApiKey.length() > 0) {
+        prefs.putString("apiKey", newApiKey);
+      }
+      delay(100); // Ensure NVS write
+      prefs.end();
+      server.send(200, "text/html", "<h1>Settings Saved! Rebooting in 3 seconds...</h1><p>Refresh after reboot.</p>");
+      delay(3000);
+      ESP.restart();
+    });
+    server.begin();
+    Serial.println("Config server started at http://" + ip + "/config");
+
+    // Fetch or use cached location
+    String savedZip = prefs.getString("zip", "");
+    float savedLat = prefs.getFloat("lat", 0.0);
+    if (savedLat == 0.0) {  // No cached lat, fetch now
+      if (savedZip.length() > 0) {
+        Serial.println("Fetching location from ZIP: " + savedZip);
+        fetchLocationFromZip(savedZip);
+      } else {
+        Serial.println("No ZIP, fetching from IP");
+        fetchLocationFromIP();
+      }
+    } else {
+      Serial.println("Using cached location");
+    }
+
+    // Load cached lat/lon/city
+    float lat = prefs.getFloat("lat", 42.0345);  // Ames fallback
+    float lon = prefs.getFloat("lon", -93.6200);
+    cachedCityName = prefs.getString("city", "Ames");
+
+    // Initialize scrolling phase
+    phaseStartTime = millis();
+
+    // Set weather URL
     weatherUrl = "/data/3.0/onecall?lat=" + String(lat) + "&lon=" + String(lon) + "&exclude=minutely,hourly,alerts&appid=" + apiKey + "&units=metric";
-    Serial.println("Weather URL: " + weatherUrl); // Debug
-    
-    // Fetch initial weather data and timezone
+    Serial.println("Weather URL: " + weatherUrl);
+
+    // Fetch initial weather and timezone
     cachedWeatherData = getWeatherData(lat, lon);
-    DynamicJsonDocument doc(4096);
+    JsonDocument doc;  // Updated to JsonDocument
     DeserializationError error = deserializeJson(doc, cachedWeatherData);
     if (!error) {
       long timezoneOffset = doc["timezone_offset"].as<long>();
       initTime(timezoneOffset);
     } else {
       Serial.println("Initial weather JSON error: " + String(error.c_str()));
-      initTime(-18000); // Fallback: UTC-5 (Ames, US, no DST)
-    }
-  } else {
-    Serial.println("IP geolocation failed: " + String(ipError.c_str()));
-    weatherUrl = "/data/3.0/onecall?lat=42.0345&lon=-93.6200&exclude=minutely,hourly,alerts&appid=" + apiKey + "&units=metric"; // Fallback: Ames, US
-    Serial.println("Fallback Weather URL: " + weatherUrl); // Debug
-    cachedCityName = "Ames";
-    cachedWeatherData = getWeatherData(42.0345, -93.6200);
-    DynamicJsonDocument doc(4096);
-    DeserializationError error = deserializeJson(doc, cachedWeatherData);
-    if (!error) {
-      long timezoneOffset = doc["timezone_offset"].as<long>();
-      initTime(timezoneOffset);
-    } else {
       initTime(-18000); // Fallback: UTC-5
     }
+    lastWeatherUpdate = millis();
+  } else {
+    Serial.println("\nWiFi connection failed or no credentials...");
+    inConfigMode = true;
+    setupConfigPortal();
   }
-  lastWeatherUpdate = millis();
+}
+
+void displayIpAddress(String ip) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_profont12_tr);
+  String displayText = "IP: " + ip;
+  int textWidth = u8g2.getStrWidth(displayText.c_str());
+  int textX = (256 - textWidth) / 2; // Center on 256px display
+  u8g2.drawStr(textX, 30, displayText.c_str());
+  u8g2.sendBuffer();
+  delay(2000); // Display for 2 seconds
 }
 
 void loop() {
-  // Update weather data every 2 minutes
-  if (millis() - lastWeatherUpdate >= weatherUpdateInterval) {
-    String ipData = getIpLocation();
-    DynamicJsonDocument ipDoc(512);
-    DeserializationError ipError = deserializeJson(ipDoc, ipData);
-    float lat = 42.0345, lon = -93.6200; // Fallback: Ames, US
-    if (!ipError) {
-      lat = ipDoc["lat"].as<float>();
-      lon = ipDoc["lon"].as<float>();
-      cachedCityName = ipDoc["city"].as<String>();
-      weatherUrl = "/data/3.0/onecall?lat=" + String(lat) + "&lon=" + String(lon) + "&exclude=minutely,hourly,alerts&appid=" + apiKey + "&units=metric";
-      Serial.println("Weather URL: " + weatherUrl); // Debug
+  if (inConfigMode) {
+    server.handleClient();
+    displayConfigScreen();  // Simple display message in config mode
+    delay(100);
+  } else {
+    server.handleClient(); // Handle /config requests
+    // Update weather data every 2 minutes (location is cached, no refetch)
+    if (millis() - lastWeatherUpdate >= weatherUpdateInterval) {
+      float lat = prefs.getFloat("lat", 42.0345);
+      float lon = prefs.getFloat("lon", -93.6200);
+      cachedCityName = prefs.getString("city", "Ames");
+      cachedWeatherData = getWeatherData(lat, lon);
+      lastWeatherUpdate = millis();
     }
-    cachedWeatherData = getWeatherData(lat, lon);
-    lastWeatherUpdate = millis();
-  }
 
-  // Update display every 100ms for smoother timing
-  displayWeatherAndTime(cachedWeatherData, cachedCityName);
-  delay(100);
+    // Update display every 100ms for smoother timing
+    displayWeatherAndTime(cachedWeatherData, cachedCityName);
+    delay(100);
+  }
+}
+
+void setupConfigPortal() {
+  // Start AP
+  WiFi.softAP("VFD-Clock-Setup");
+  Serial.print("AP IP address: ");
+  Serial.println(WiFi.softAPIP());
+
+  // Setup web server routes
+  server.on("/", []() {
+    server.send(200, "text/html", apHtmlPage);
+  });
+
+  server.on("/save", HTTP_POST, []() {
+    String ssid = server.arg("ssid");
+    String pass = server.arg("pass");
+    String zip = server.arg("zip");
+    String newApiKey = server.arg("apiKey");
+    Serial.println("Saving config: SSID=" + ssid + ", ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "default"));
+    prefs.begin("config", false);
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    if (zip.length() > 0) {
+      prefs.putString("zip", zip);
+    }
+    if (newApiKey.length() > 0) {
+      prefs.putString("apiKey", newApiKey);
+    } else {
+      prefs.putString("apiKey", "YOUR_OPENWEATHERMAP_API_KEY"); // Default
+    }
+    delay(100); // Ensure NVS write
+    prefs.end();
+
+    server.send(200, "text/html", "<h1>Configuration Saved! Rebooting in 3 seconds...</h1><p>Connect to your WiFi and refresh if needed.</p>");
+    delay(3000);
+    ESP.restart();
+  });
+
+  server.begin();
+  Serial.println("Config portal started. Connect to 'VFD-Clock-Setup' and go to https://192.168.4.1");
+}
+
+void fetchLocationFromZip(String zip) {
+  HTTPClient http;
+  String geoUrl = "http://" + String(weatherServer) + "/geo/1.0/zip?zip=" + zip + ",US&appid=" + apiKey;
+  http.begin(geoUrl);
+  int httpCode = http.GET();
+  if (httpCode == HTTP_CODE_OK) {
+    String geoData = http.getString();
+    JsonDocument geoDoc;  // Updated to JsonDocument
+    DeserializationError geoError = deserializeJson(geoDoc, geoData);
+    if (!geoError) {
+      float lat = geoDoc["lat"].as<float>();
+      float lon = geoDoc["lon"].as<float>();
+      String city = geoDoc["name"].as<String>();
+      prefs.begin("config", false);
+      prefs.putFloat("lat", lat);
+      prefs.putFloat("lon", lon);
+      prefs.putString("city", city);
+      delay(100); // Ensure NVS write
+      prefs.end();
+      cachedCityName = city;
+      Serial.println("ZIP location: " + city + " (" + String(lat) + ", " + String(lon) + ")");
+      http.end();
+      return;
+    }
+  }
+  Serial.println("ZIP fetch failed, falling back to IP");
+  http.end();
+  fetchLocationFromIP();
+}
+
+void fetchLocationFromIP() {
+  String ipData = getIpLocation();
+  JsonDocument ipDoc;  // Updated to JsonDocument
+  DeserializationError ipError = deserializeJson(ipDoc, ipData);
+  if (!ipError) {
+    float lat = ipDoc["latitude"].as<float>();
+    float lon = ipDoc["longitude"].as<float>();
+    String city = ipDoc["city"].as<String>();
+    prefs.begin("config", false);
+    prefs.putFloat("lat", lat);
+    prefs.putFloat("lon", lon);
+    prefs.putString("city", city);
+    delay(100); // Ensure NVS write
+    prefs.end();
+    cachedCityName = city;
+    Serial.println("IP location: " + city + " (" + String(lat) + ", " + String(lon) + ")");
+  } else {
+    Serial.println("IP fetch failed, using Ames fallback");
+    prefs.begin("config", false);
+    prefs.putFloat("lat", 42.0345);
+    prefs.putFloat("lon", -93.6200);
+    prefs.putString("city", "Ames");
+    delay(100); // Ensure NVS write
+    prefs.end();
+    cachedCityName = "Ames";
+  }
+}
+
+void displayConfigScreen() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_profont17_tr);
+  u8g2.drawStr(1, 15, "Config Mode");
+  u8g2.setFont(u8g2_font_profont12_tr);
+  int urlWidth = u8g2.getStrWidth("https://192.168.4.1");
+  int urlX = (256 - urlWidth) / 2; // Center on 256px display
+  u8g2.drawStr(urlX, 35, "https://192.168.4.1");
+  u8g2.sendBuffer();
 }
 
 String getIpLocation() {
   HTTPClient http;
   String payload = "";
-
-  String fullUrl = "http://" + String(ipApiServer) + ipApiUrl;
-  Serial.println("IP API URL: " + fullUrl); // Debug
+  String fullUrl = "https://" + String(ipApiServer) + ipApiUrl;
   http.begin(fullUrl);
-
   int httpCode = http.GET();
   if (httpCode == HTTP_CODE_OK) {
     payload = http.getString();
-    Serial.println("IP API response: " + payload); // Debug
   } else {
-    Serial.println("IP API request failed with code: " + String(httpCode));
+    Serial.println("IP API failed: " + String(httpCode));
     payload = "Error";
   }
-
   http.end();
   return payload;
 }
@@ -171,28 +390,21 @@ String getWeatherData(float lat, float lon) {
   int retryCount = 0;
 
   String fullUrl = "http://" + String(weatherServer) + weatherUrl;
-  Serial.println("Attempting Weather API request: " + fullUrl); // Debug
-
   while (retryCount < maxRetries) {
     http.begin(fullUrl);
     int httpCode = http.GET();
-    Serial.println("Weather API HTTP code: " + String(httpCode)); // Debug
     if (httpCode == HTTP_CODE_OK) {
       payload = http.getString();
-      Serial.println("Weather API response: " + payload); // Debug
       break;
     } else {
-      Serial.println("Weather API request failed with code: " + String(httpCode));
       payload = "Error";
       retryCount++;
       if (retryCount < maxRetries) {
-        Serial.println("Retrying... Attempt " + String(retryCount + 1));
-        delay(2000); // Wait 2 seconds before retry
+        delay(2000);
       }
     }
     http.end();
   }
-
   return payload;
 }
 
@@ -218,7 +430,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   }
 
   // Parse JSON
-  DynamicJsonDocument doc(4096);
+  JsonDocument doc;  // Updated to JsonDocument
   DeserializationError error = deserializeJson(doc, jsonData);
   if (error) {
     u8g2.setFont(u8g2_font_profont17_tr);
@@ -228,7 +440,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
     return;
   }
 
-  // Extract weather data from One Call API 3.0
+  // Extract weather data
   float tempC = doc["current"]["temp"];
   float tempHighC = doc["daily"][0]["temp"]["max"];
   float tempLowC = doc["daily"][0]["temp"]["min"];
@@ -242,12 +454,12 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   float tempLowF = tempLowC * 9.0 / 5.0 + 32;
   float windSpeedMph = windSpeedMs * 2.237;
 
-  // Format strings: current temp with conditional decimal, others without
+  // Format strings
   char tempStr[8];
   if (tempF >= 0 && tempF < 100) {
-    snprintf(tempStr, sizeof(tempStr), "%.1f", tempF); // e.g., 75.6
+    snprintf(tempStr, sizeof(tempStr), "%.1f", tempF);
   } else {
-    snprintf(tempStr, sizeof(tempStr), "%.0f", tempF); // e.g., 100, -5
+    snprintf(tempStr, sizeof(tempStr), "%.0f", tempF);
   }
   char tempHighStr[8];
   snprintf(tempHighStr, sizeof(tempHighStr), "%.0f", tempHighF);
@@ -256,25 +468,9 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   char humidityStr[8];
   snprintf(humidityStr, sizeof(humidityStr), "%.0f%%", humidity);
   char windSpeedStr[8];
-  snprintf(windSpeedStr, sizeof(windSpeedStr), "%.0f mph", windSpeedMph);
+  snprintf(windSpeedStr, sizeof(windSpeedStr), "%.0fmph", windSpeedMph);
 
-  // Debug temperature strings and positions
-  Serial.println("tempF: " + String(tempF) + ", tempStr: " + String(tempStr));
-  Serial.println("tempHighStr: " + String(tempHighStr));
-  Serial.println("tempLowStr: " + String(tempLowStr));
-  u8g2.setFont(u8g2_font_profont17_tr);
-  Serial.println("Current temp width: " + String(u8g2.getStrWidth(tempStr)));
-  u8g2.setFont(u8g2_font_profont11_tr);
-  Serial.println("High temp width: " + String(u8g2.getStrWidth(tempHighStr)));
-  Serial.println("High temp circle x: " + String(141 + u8g2.getStrWidth(tempHighStr) + 3));
-  Serial.println("High temp circle y: 29");
-  Serial.println("High temp F x: " + String(141 + u8g2.getStrWidth(tempHighStr) + 7));
-  Serial.println("Low temp width: " + String(u8g2.getStrWidth(tempLowStr)));
-  Serial.println("Low temp circle x: " + String(141 + u8g2.getStrWidth(tempLowStr) + 3));
-  Serial.println("Low temp circle y: 40");
-  Serial.println("Low temp F x: " + String(141 + u8g2.getStrWidth(tempLowStr) + 7));
-
-  // Get time in 12-hour format
+  // Get time
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
     u8g2.setFont(u8g2_font_profont17_tr);
@@ -283,7 +479,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
     return;
   }
   char hoursStr[3];
-  strftime(hoursStr, sizeof(hoursStr), "%I", &timeinfo); // Hours without leading zero
+  strftime(hoursStr, sizeof(hoursStr), "%I", &timeinfo);
   char minutesStr[3];
   strftime(minutesStr, sizeof(minutesStr), "%M", &timeinfo);
   char secondsStr[3];
@@ -295,149 +491,161 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   char dayStr[3];
   strftime(dayStr, sizeof(dayStr), "%d", &timeinfo);
 
-  // Get milliseconds for colon sync
+  // Colon sync
   time_t now;
   time(&now);
   struct timeval tv;
   gettimeofday(&tv, nullptr);
   long milliseconds = tv.tv_usec / 1000;
-  colonOn = (milliseconds < 500); // On for 0-499ms, off for 500-999ms
+  colonOn = (milliseconds < 500);
 
-  // Debug time and colon state
-  Serial.println("Time: " + String(hoursStr) + ":" + String(minutesStr) + ":" + String(secondsStr) + "." + String(milliseconds) + " " + String(ampmStr));
-  Serial.println("Colon state: " + String(colonOn ? "ON" : "OFF"));
   u8g2.setFont(u8g2_font_profont29_tr);
   int hoursWidth = u8g2.getStrWidth(hoursStr);
   int colonWidth = u8g2.getStrWidth(":");
   int minutesWidth = u8g2.getStrWidth(minutesStr);
   int secondsWidth = u8g2.getStrWidth(secondsStr);
-  Serial.println("Hours width: " + String(hoursWidth));
-  Serial.println("Colon width: " + String(colonWidth));
-  Serial.println("Minutes width: " + String(minutesWidth));
-  Serial.println("Seconds width: " + String(secondsWidth));
 
-  // Select weather icon
+  // Weather icon
   const unsigned char* weatherIcon;
   int iconWidth = 17, iconHeight = 16;
   if (strcmp(weatherMain, "Clear") == 0) {
     weatherIcon = image_weather_sun_bits;
     iconWidth = 15; iconHeight = 16;
-    Serial.println("Selected sun icon");
   } else if (strcmp(weatherMain, "Clouds") == 0) {
     weatherIcon = image_weather_cloud_sunny_bits;
-    Serial.println("Selected cloud sunny icon");
   } else if (strcmp(weatherMain, "Rain") == 0 || strcmp(weatherMain, "Drizzle") == 0) {
     weatherIcon = image_weather_cloud_rain_bits;
-    Serial.println("Selected rain icon");
   } else if (strcmp(weatherMain, "Thunderstorm") == 0) {
     weatherIcon = image_weather_cloud_lightning_bolt_bits;
-    Serial.println("Selected lightning icon");
   } else if (strcmp(weatherMain, "Snow") == 0) {
     weatherIcon = image_weather_frost_bits;
     iconWidth = 15; iconHeight = 16;
-    Serial.println("Selected frost icon");
   } else {
     weatherIcon = image_weather_sun_bits;
     iconWidth = 15; iconHeight = 16;
-    Serial.println("Selected fallback sun icon");
   }
 
-  // Layout from updated UI editor
+  // Draw everything except city name
   u8g2.setFontMode(1);
   u8g2.setBitmapMode(1);
 
-  // Draw time with synchronized blinking colons
+  int x = 59;
   u8g2.setFont(u8g2_font_profont29_tr);
-  int x = 59; // Base x-coordinate for time
-  u8g2.drawStr(x, 22, hoursStr); // Hours
+  u8g2.drawStr(x, 22, hoursStr);
   x += hoursWidth + 2;
-  if (colonOn) {
-    u8g2.drawStr(x, 22, ":"); // First colon
-  }
+  if (colonOn) u8g2.drawStr(x, 22, ":");
   x += colonWidth + 2;
-  u8g2.drawStr(x, 22, minutesStr); // Minutes
+  u8g2.drawStr(x, 22, minutesStr);
   x += minutesWidth + 2;
-  if (colonOn) {
-    u8g2.drawStr(x, 22, ":"); // Second colon
-  }
+  if (colonOn) u8g2.drawStr(x, 22, ":");
   x += colonWidth + 2;
-  u8g2.drawStr(x, 22, secondsStr); // Seconds
+  u8g2.drawStr(x, 22, secondsStr);
 
-  // Draw current temperature with reduced kerning around decimal
   u8g2.setFont(u8g2_font_profont17_tr);
   if (tempF >= 0 && tempF < 100) {
-    // Split tempStr into integer, decimal point, and fractional digit
     char intPart[4];
     char decimalPoint[2] = ".";
     char fractionDigit[2];
     int dotIndex = String(tempStr).indexOf('.');
     strncpy(intPart, tempStr, dotIndex);
     intPart[dotIndex] = '\0';
-    fractionDigit[0] = tempStr[dotIndex + 1]; // e.g., "6"
+    fractionDigit[0] = tempStr[dotIndex + 1];
     fractionDigit[1] = '\0';
-    // Draw parts with reduced kerning
-    int kerning_adjustment = 1; // Pixels to reduce around decimal
+    int kerning_adjustment = 1;
     int tempX = 86;
-    u8g2.drawUTF8(tempX, 43, intPart); // Integer part (e.g., "75")
+    u8g2.drawUTF8(tempX, 43, intPart);
     tempX += u8g2.getStrWidth(intPart) - kerning_adjustment;
-    u8g2.drawUTF8(tempX, 43, decimalPoint); // Decimal point (e.g., ".")
+    u8g2.drawUTF8(tempX, 43, decimalPoint);
     tempX += u8g2.getStrWidth(decimalPoint) - kerning_adjustment;
-    u8g2.drawUTF8(tempX, 43, fractionDigit); // Fractional digit (e.g., "6")
-    tempX += u8g2.getStrWidth(fractionDigit)+3;
-    u8g2.drawCircle(tempX, 33, 2); // Degree circle
-    u8g2.drawUTF8(tempX + 4, 43, "F"); // F
-    // Debug kerning positions
-    Serial.println("Current temp int part: " + String(intPart) + ", x: 86");
-    Serial.println("Current temp decimal point x: " + String(86 + u8g2.getStrWidth(intPart) - kerning_adjustment));
-    Serial.println("Current temp fraction digit: " + String(fractionDigit) + ", x: " + String(86 + u8g2.getStrWidth(intPart) + u8g2.getStrWidth(decimalPoint) - 2 * kerning_adjustment));
-    Serial.println("Current temp degree circle x: " + String(86 + u8g2.getStrWidth(intPart) + u8g2.getStrWidth(decimalPoint) + u8g2.getStrWidth(fractionDigit) - 2 * kerning_adjustment));
-    Serial.println("Current temp F x: " + String(86 + u8g2.getStrWidth(intPart) + u8g2.getStrWidth(decimalPoint) + u8g2.getStrWidth(fractionDigit) - 2 * kerning_adjustment + 4));
+    u8g2.drawUTF8(tempX, 43, fractionDigit);
+    tempX += u8g2.getStrWidth(fractionDigit) + 3;
+    u8g2.drawCircle(tempX, 33, 2);
+    u8g2.drawUTF8(tempX + 4, 43, "F");
   } else {
-    u8g2.drawUTF8(86, 43, tempStr); // e.g., "100", "-5"
+    u8g2.drawUTF8(86, 43, tempStr);
     int tempX = 86 + u8g2.getStrWidth(tempStr);
-    u8g2.drawCircle(tempX, 33, 2); // Degree circle
-    u8g2.drawUTF8(tempX + 4, 43, "F"); // F
+    u8g2.drawCircle(tempX, 33, 2);
+    u8g2.drawUTF8(tempX + 4, 43, "F");
   }
 
-  // Draw other elements
-  u8g2.drawXBM(169, 30, iconWidth, iconHeight, weatherIcon); // Single weather icon
-  u8g2.drawXBM(74, 30, 16, 16, image_Temperature_bits); // Temp icon
-  u8g2.drawBox(56, 26, 21, 21); // Box around time
+  u8g2.drawXBM(169, 30, iconWidth, iconHeight, weatherIcon);
+  u8g2.drawXBM(74, 30, 16, 16, image_Temperature_bits);
+  u8g2.drawBox(56, 26, 21, 21);
   u8g2.setDrawColor(2);
   u8g2.setFont(u8g2_font_profont17_tr);
-  u8g2.drawStr(58, 42, ampmStr); // AM/PM
+  u8g2.drawStr(58, 42, ampmStr);
   u8g2.setDrawColor(1);
-  u8g2.drawLine(58, 26, 184, 26); // Separator line
+  u8g2.drawLine(58, 26, 184, 26);
 
-  // Draw high temperature (number, degree circle, F)
-  u8g2.drawXBM(134, 29, 5, 7, image_arrow_up_bits); // High temp arrow
+  u8g2.drawXBM(134, 29, 5, 7, image_arrow_up_bits);
   u8g2.setFont(u8g2_font_profont11_tr);
-  u8g2.drawUTF8(141, 36, tempHighStr); // Number
+  u8g2.drawUTF8(141, 36, tempHighStr);
   int highTempX = 141 + u8g2.getStrWidth(tempHighStr) + 3;
-  u8g2.drawCircle(highTempX, 29, 1); // Degree circle
-  u8g2.drawUTF8(highTempX + 4, 36, "F"); // F
+  u8g2.drawCircle(highTempX, 29, 1);
+  u8g2.drawUTF8(highTempX + 4, 36, "F");
 
-  // Draw low temperature (number, degree circle, F)
-  u8g2.drawXBM(134, 40, 5, 7, image_arrow_down_bits); // Low temp arrow
-  u8g2.drawUTF8(141, 47, tempLowStr); // Number
+  u8g2.drawXBM(134, 40, 5, 7, image_arrow_down_bits);
+  u8g2.drawUTF8(141, 47, tempLowStr);
   int lowTempX = 141 + u8g2.getStrWidth(tempLowStr) + 3;
-  u8g2.drawCircle(lowTempX, 40, 1); // Degree circle
-  u8g2.drawUTF8(lowTempX + 4, 47, "F"); // F
+  u8g2.drawCircle(lowTempX, 40, 1);
+  u8g2.drawUTF8(lowTempX + 4, 47, "F");
 
-  u8g2.drawFrame(3, 3, 50, 44); // Frame around date
-  u8g2.drawBox(3, 3, 50, 13); // Box for month/day
+  u8g2.drawFrame(3, 3, 50, 44);
+  u8g2.drawBox(3, 3, 50, 13);
   u8g2.setDrawColor(2);
   u8g2.setFont(u8g2_font_profont29_tr);
-  u8g2.drawStr(12, 40, dayStr); // Day of month
+  u8g2.drawStr(12, 40, dayStr);
   u8g2.setFont(u8g2_font_profont12_tr);
-  u8g2.drawStr(10, 14, monthDayStr); // Month and day of week
+  u8g2.drawStr(10, 14, monthDayStr);
   u8g2.setDrawColor(1);
-  u8g2.drawXBM(197, 15, 11, 16, image_weather_humidity_white_bits); // Humidity icon
+  u8g2.drawXBM(197, 15, 11, 16, image_weather_humidity_white_bits);
   u8g2.setFont(u8g2_font_profont15_tr);
-  u8g2.drawStr(191, 12, cityName.c_str()); // Location
-  u8g2.drawStr(216, 28, humidityStr); // Humidity with %
-  u8g2.drawStr(216, 45, windSpeedStr); // Wind speed with mph
-  u8g2.drawXBM(195, 32, 15, 16, image_weather_wind_bits); // Wind icon
+
+  // Scroll city name if too long, with masking
+  cityWidth = u8g2.getStrWidth(cityName.c_str());
+  if (cityWidth > 65) { // Available width from x=191 to x=256
+    unsigned long elapsed = millis() - phaseStartTime;
+    if (elapsed > cycleTime) {
+      phaseStartTime = millis();
+      scrollPhase = 0;
+      cityX = 191;
+    } else if (elapsed < staticDelay) {
+      // Static phase: hold at start (end may be cut off)
+      scrollPhase = 0;
+      cityX = 191;
+    } else {
+      // Scroll phase: split into left scroll and right scroll-in
+      scrollPhase = 1;
+      float scrollProgress = (elapsed - staticDelay) / (float)scrollDelay; // 0 to 1
+      if (elapsed < staticDelay + scrollLeftDuration) {
+        // Scroll left (5s): from 191 to 191 - cityWidth
+        float leftProgress = (elapsed - staticDelay) / (float)scrollLeftDuration; // 0 to 1
+        cityX = 191 - (cityWidth * leftProgress);
+        if (cityX < 191 - cityWidth) {
+          cityX = 191 - cityWidth; // Clamp at fully offscreen
+        }
+      } else {
+        // Scroll in from right (5s): from 256 to 191
+        float rightProgress = (elapsed - staticDelay - scrollLeftDuration) / (float)scrollLeftDuration; // 0 to 1
+        cityX = 256 - ((256 - 191) * rightProgress);
+        if (cityX < 191) {
+          cityX = 191; // Clamp at starting position
+        }
+      }
+    }
+  } else {
+    // Short name: static, no scrolling
+    cityX = 191;
+  }
+
+  // Mask city name to prevent overlap (clip to x=191 to x=256)
+  u8g2.setClipWindow(191, 0, 256, 50);
+  u8g2.drawStr(cityX, 12, cityName.c_str());
+  u8g2.setClipWindow(0, 0, u8g2.getDisplayWidth(), u8g2.getDisplayHeight()); // Disable clipping
+
+  u8g2.drawStr(216, 28, humidityStr);
+  u8g2.drawStr(216, 45, windSpeedStr);
+  u8g2.drawXBM(195, 32, 15, 16, image_weather_wind_bits);
 
   u8g2.sendBuffer();
 }
