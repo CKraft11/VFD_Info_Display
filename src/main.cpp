@@ -16,7 +16,7 @@
 
 // OpenWeatherMap API details
 const char* weatherServer = "api.openweathermap.org";
-String apiKey = "YOUR_OPENWEATHERMAP_API_KEY"; // Default One Call API 3.0 key
+String apiKey; // Loaded from preferences
 String weatherUrl; // Set dynamically after location setup
 
 // IP Geolocation API (ipapi.co) - Fallback if no ZIP
@@ -46,9 +46,10 @@ unsigned long phaseStartTime = 0;
 int scrollPhase = 0; // 0: static, 1: scrolling
 int cityWidth = 0; // Will store width of city name
 const unsigned long staticDelay = 5000; // Hold static for 5 seconds
-const unsigned long scrollDelay = 10000; // Scroll for 10 seconds (5s left + 5s right)
-const unsigned long scrollLeftDuration = 5000; // Scroll left for 5 seconds
-const unsigned long cycleTime = staticDelay + scrollDelay; // Total cycle 15 seconds
+const unsigned long scrollLeftDuration = 15000; // Scroll left for 8 seconds (slower)
+const unsigned long scrollRightDuration = 5000; // Scroll right for 5 seconds
+const unsigned long scrollDelay = scrollLeftDuration + scrollRightDuration; // Total scroll time
+const unsigned long cycleTime = staticDelay + scrollDelay; // Total cycle 18 seconds
 
 // Weather icons from UI editor (unchanged)
 static const unsigned char image_arrow_down_bits[] = {0x04,0x04,0x04,0x04,0x15,0x0e,0x04};
@@ -65,8 +66,16 @@ static const unsigned char image_weather_wind_bits[] = {0x00,0x00,0x00,0x00,0x00
 // Initialize U8g2 for GP1287AI VFD with 180-degree rotation
 U8G2_GP1287AI_256X50_F_4W_HW_SPI u8g2(U8G2_R2, CS, U8X8_PIN_NONE, RESET);
 
-// HTML for config page (AP mode)
-const char* apHtmlPage = R"rawliteral(
+// Function to generate AP HTML with pre-filled values
+String getApHtmlPage() {
+  prefs.begin("config", true); // Read-only
+  String savedSsid = prefs.getString("ssid", "");
+  String savedPass = prefs.getString("pass", "");
+  String savedZip = prefs.getString("zip", "");
+  String savedApiKey = prefs.getString("apiKey", "");
+  prefs.end();
+
+  String html = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head><title>VFD Clock Setup</title></head>
@@ -74,19 +83,27 @@ const char* apHtmlPage = R"rawliteral(
 <h1>Configure WiFi and Location</h1>
 <p>Enter your home WiFi details and optional settings.</p>
 <form action="/save" method="POST">
-  SSID: <input type="text" name="ssid" required><br><br>
-  Password: <input type="password" name="pass" required><br><br>
-  ZIP Code (optional): <input type="text" name="zip" placeholder="e.g., 12345"><br><br>
-  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" placeholder="e.g., 32-char key"><br><br>
+  SSID: <input type="text" name="ssid" value=")rawliteral" + savedSsid + R"rawliteral(" required><br><br>
+  Password: <input type="password" name="pass" value=")rawliteral" + savedPass + R"rawliteral(" required><br><br>
+  ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
+  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
   <input type="submit" value="Save and Reboot">
 </form>
 <p>After saving, the device will reboot and connect to your WiFi.</p>
 </body>
 </html>
 )rawliteral";
+  return html;
+}
 
-// HTML for config page (WiFi mode)
-const char* wifiHtmlPage = R"rawliteral(
+// Function to generate WiFi config HTML with pre-filled values
+String getWifiHtmlPage() {
+  prefs.begin("config", true); // Read-only
+  String savedZip = prefs.getString("zip", "");
+  String savedApiKey = prefs.getString("apiKey", "");
+  prefs.end();
+
+  String html = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head><title>VFD Clock Settings</title></head>
@@ -94,14 +111,16 @@ const char* wifiHtmlPage = R"rawliteral(
 <h1>Update Location and API Key</h1>
 <p>Update the ZIP code and/or OpenWeatherMap API key.</p>
 <form action="/save-config" method="POST">
-  ZIP Code (optional): <input type="text" name="zip" placeholder="e.g., 12345"><br><br>
-  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" placeholder="e.g., 32-char key"><br><br>
+  ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
+  OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
   <input type="submit" value="Save and Reboot">
 </form>
 <p>After saving, the device will reboot to apply changes.</p>
 </body>
 </html>
 )rawliteral";
+  return html;
+}
 
 // Function declarations
 void setupConfigPortal();
@@ -120,18 +139,21 @@ void setup() {
   delay(1000);
   Serial.println("Starting VFD weather and time display...");
 
-  // Initialize NVS
+  // Initialize NVS for initial loads
   prefs.begin("config", false);
-  apiKey = prefs.getString("apiKey", "YOUR_OPENWEATHERMAP_API_KEY"); // Load or use default
+  apiKey = prefs.getString("apiKey", ""); // Load or empty
 
   // Initialize VFD display
   u8g2.begin();
   u8g2.setFontMode(1);
   u8g2.setBitmapMode(1); // Transparent as per UI editor
 
-  // Check for saved WiFi and try to connect
+  // Load saved WiFi credentials
   String savedSsid = prefs.getString("ssid", "");
   String savedPass = prefs.getString("pass", "");
+  prefs.end(); // Close after loading initial config
+
+  // Try to connect to saved WiFi if credentials exist
   if (savedSsid.length() > 0 && savedPass.length() > 0) {
     Serial.print("Trying to connect to saved WiFi: ");
     Serial.println(savedSsid);
@@ -154,22 +176,20 @@ void setup() {
 
     // Setup config routes for WiFi mode
     server.on("/config", []() {
-      server.send(200, "text/html", wifiHtmlPage);
+      server.send(200, "text/html", getWifiHtmlPage());
     });
     server.on("/save-config", HTTP_POST, []() {
       String zip = server.arg("zip");
       String newApiKey = server.arg("apiKey");
-      Serial.println("Saving config: ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "default"));
+      Serial.println("Saving config: ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
       prefs.begin("config", false);
+      prefs.putString("zip", zip);
       if (zip.length() > 0) {
-        prefs.putString("zip", zip);
         prefs.remove("lat");
         prefs.remove("lon");
         prefs.remove("city");
       }
-      if (newApiKey.length() > 0) {
-        prefs.putString("apiKey", newApiKey);
-      }
+      prefs.putString("apiKey", newApiKey);
       delay(100); // Ensure NVS write
       prefs.end();
       server.send(200, "text/html", "<h1>Settings Saved! Rebooting in 3 seconds...</h1><p>Refresh after reboot.</p>");
@@ -179,9 +199,14 @@ void setup() {
     server.begin();
     Serial.println("Config server started at http://" + ip + "/config");
 
+    delay(2000); // Allow network to settle before HTTP requests
+
     // Fetch or use cached location
+    prefs.begin("config", true); // Read-only
     String savedZip = prefs.getString("zip", "");
     float savedLat = prefs.getFloat("lat", 0.0);
+    prefs.end();
+
     if (savedLat == 0.0) {  // No cached lat, fetch now
       if (savedZip.length() > 0) {
         Serial.println("Fetching location from ZIP: " + savedZip);
@@ -195,9 +220,11 @@ void setup() {
     }
 
     // Load cached lat/lon/city
+    prefs.begin("config", true); // Read-only
     float lat = prefs.getFloat("lat", 42.0345);  // Ames fallback
     float lon = prefs.getFloat("lon", -93.6200);
     cachedCityName = prefs.getString("city", "Ames");
+    prefs.end();
 
     // Initialize scrolling phase
     phaseStartTime = millis();
@@ -245,9 +272,11 @@ void loop() {
     server.handleClient(); // Handle /config requests
     // Update weather data every 2 minutes (location is cached, no refetch)
     if (millis() - lastWeatherUpdate >= weatherUpdateInterval) {
+      prefs.begin("config", true);
       float lat = prefs.getFloat("lat", 42.0345);
       float lon = prefs.getFloat("lon", -93.6200);
       cachedCityName = prefs.getString("city", "Ames");
+      prefs.end();
       cachedWeatherData = getWeatherData(lat, lon);
       lastWeatherUpdate = millis();
     }
@@ -266,7 +295,7 @@ void setupConfigPortal() {
 
   // Setup web server routes
   server.on("/", []() {
-    server.send(200, "text/html", apHtmlPage);
+    server.send(200, "text/html", getApHtmlPage());
   });
 
   server.on("/save", HTTP_POST, []() {
@@ -274,18 +303,12 @@ void setupConfigPortal() {
     String pass = server.arg("pass");
     String zip = server.arg("zip");
     String newApiKey = server.arg("apiKey");
-    Serial.println("Saving config: SSID=" + ssid + ", ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "default"));
+    Serial.println("Saving config: SSID=" + ssid + ", ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
     prefs.begin("config", false);
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
-    if (zip.length() > 0) {
-      prefs.putString("zip", zip);
-    }
-    if (newApiKey.length() > 0) {
-      prefs.putString("apiKey", newApiKey);
-    } else {
-      prefs.putString("apiKey", "YOUR_OPENWEATHERMAP_API_KEY"); // Default
-    }
+    prefs.putString("zip", zip);
+    prefs.putString("apiKey", newApiKey);
     delay(100); // Ensure NVS write
     prefs.end();
 
@@ -447,6 +470,10 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   float humidity = doc["current"]["humidity"];
   float windSpeedMs = doc["current"]["wind_speed"];
   const char* weatherMain = doc["current"]["weather"][0]["main"];
+  String dailySummary = doc["daily"][0]["summary"].as<String>();
+
+  // Combine city name and daily summary
+  String displayText = cityName + ", " + dailySummary;
 
   // Convert to Fahrenheit and mph
   float tempF = tempC * 9.0 / 5.0 + 32;
@@ -601,8 +628,8 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   u8g2.drawXBM(197, 15, 11, 16, image_weather_humidity_white_bits);
   u8g2.setFont(u8g2_font_profont15_tr);
 
-  // Scroll city name if too long, with masking
-  cityWidth = u8g2.getStrWidth(cityName.c_str());
+  // Scroll city name with daily summary if too long, with masking
+  cityWidth = u8g2.getStrWidth(displayText.c_str());
   if (cityWidth > 65) { // Available width from x=191 to x=256
     unsigned long elapsed = millis() - phaseStartTime;
     if (elapsed > cycleTime) {
@@ -618,7 +645,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
       scrollPhase = 1;
       float scrollProgress = (elapsed - staticDelay) / (float)scrollDelay; // 0 to 1
       if (elapsed < staticDelay + scrollLeftDuration) {
-        // Scroll left (5s): from 191 to 191 - cityWidth
+        // Scroll left (8s): from 191 to 191 - cityWidth
         float leftProgress = (elapsed - staticDelay) / (float)scrollLeftDuration; // 0 to 1
         cityX = 191 - (cityWidth * leftProgress);
         if (cityX < 191 - cityWidth) {
@@ -626,7 +653,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
         }
       } else {
         // Scroll in from right (5s): from 256 to 191
-        float rightProgress = (elapsed - staticDelay - scrollLeftDuration) / (float)scrollLeftDuration; // 0 to 1
+        float rightProgress = (elapsed - staticDelay - scrollLeftDuration) / (float)scrollRightDuration; // 0 to 1
         cityX = 256 - ((256 - 191) * rightProgress);
         if (cityX < 191) {
           cityX = 191; // Clamp at starting position
@@ -640,7 +667,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
 
   // Mask city name to prevent overlap (clip to x=191 to x=256)
   u8g2.setClipWindow(191, 0, 256, 50);
-  u8g2.drawStr(cityX, 12, cityName.c_str());
+  u8g2.drawStr(cityX, 12, displayText.c_str());
   u8g2.setClipWindow(0, 0, u8g2.getDisplayWidth(), u8g2.getDisplayHeight()); // Disable clipping
 
   u8g2.drawStr(216, 28, humidityStr);
