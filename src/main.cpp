@@ -7,6 +7,7 @@
 #include <time.h>
 #include <Preferences.h>  // For NVS storage
 #include <WebServer.h>    // For config portal
+#include "esp_system.h"
 
 // SPI pin definitions for WeAct ESP32-C3 Core Board
 #define MOSI 6   // GPIO6 (VSPI MOSI)
@@ -51,6 +52,52 @@ const unsigned long scrollRightDuration = 5000; // Scroll right for 5 seconds
 const unsigned long scrollDelay = scrollLeftDuration + scrollRightDuration; // Total scroll time
 const unsigned long cycleTime = staticDelay + scrollDelay; // Total cycle 18 seconds
 
+// Display brightness configuration (percentages and offsets stored in NVS)
+int dayBrightnessPercent = 100;
+int nightBrightnessPercent = 10;
+int sunriseOffsetMinutes = 0;
+int sunsetOffsetMinutes = 0;
+uint8_t dayContrast = 255;
+uint8_t nightContrast = 26; // ~10% of full brightness by default
+uint8_t currentBrightness = 255;
+
+static inline int clampPercentage(int value) {
+  return constrain(value, 0, 100);
+}
+
+static inline int clampOffsetMinutes(int value) {
+  return constrain(value, -720, 720); // Allow up to +/-12 hours
+}
+
+static inline uint8_t percentToContrast(int percent) {
+  percent = clampPercentage(percent);
+  return static_cast<uint8_t>((percent * 255 + 50) / 100);
+}
+
+static inline void refreshContrastLevels() {
+  dayBrightnessPercent = clampPercentage(dayBrightnessPercent);
+  nightBrightnessPercent = clampPercentage(nightBrightnessPercent);
+  sunriseOffsetMinutes = clampOffsetMinutes(sunriseOffsetMinutes);
+  sunsetOffsetMinutes = clampOffsetMinutes(sunsetOffsetMinutes);
+  dayContrast = percentToContrast(dayBrightnessPercent);
+  nightContrast = percentToContrast(nightBrightnessPercent);
+}
+
+// Screensaver (Conway's Game of Life) configuration
+const uint8_t LIFE_COLS = 64;
+const uint8_t LIFE_ROWS = 10;
+const uint8_t LIFE_CELL_WIDTH = 4;
+const uint8_t LIFE_CELL_HEIGHT = 5;
+const unsigned long SCREENSAVER_DURATION_MS = 20000;      // 20 seconds
+const unsigned long LIFE_STEP_INTERVAL_MS = 120;          // Update rate
+bool screensaverActive = false;
+unsigned long screensaverStartMillis = 0;
+unsigned long lastLifeStepMillis = 0;
+int lastScreensaverHour = -1;
+int lastScreensaverMinute = -1;
+bool lifeGrid[LIFE_ROWS][LIFE_COLS];
+bool lifeBuffer[LIFE_ROWS][LIFE_COLS];
+
 // Weather icons from UI editor (unchanged)
 static const unsigned char image_arrow_down_bits[] = {0x04,0x04,0x04,0x04,0x15,0x0e,0x04};
 static const unsigned char image_arrow_up_bits[] = {0x04,0x0e,0x15,0x04,0x04,0x04,0x04};
@@ -73,6 +120,10 @@ String getApHtmlPage() {
   String savedPass = prefs.getString("pass", "");
   String savedZip = prefs.getString("zip", "");
   String savedApiKey = prefs.getString("apiKey", "");
+  int savedDayBrightness = clampPercentage(prefs.getInt("dayBright", 100));
+  int savedNightBrightness = clampPercentage(prefs.getInt("nightBright", 10));
+  int savedSunriseOffset = clampOffsetMinutes(prefs.getInt("sunriseOffset", 0));
+  int savedSunsetOffset = clampOffsetMinutes(prefs.getInt("sunsetOffset", 0));
   prefs.end();
 
   String html = R"rawliteral(
@@ -87,6 +138,11 @@ String getApHtmlPage() {
   Password: <input type="password" name="pass" value=")rawliteral" + savedPass + R"rawliteral(" required><br><br>
   ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
   OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
+  Day Brightness (0-100%): <input type="number" name="dayBrightness" min="0" max="100" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
+  Night Brightness (0-100%): <input type="number" name="nightBrightness" min="0" max="100" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
+  Sunrise Offset (minutes): <input type="number" name="sunriseOffset" min="-720" max="720" value=")rawliteral" + String(savedSunriseOffset) + R"rawliteral("><br>
+  Sunset Offset (minutes): <input type="number" name="sunsetOffset" min="-720" max="720" value=")rawliteral" + String(savedSunsetOffset) + R"rawliteral("><br>
+  <small>Positive offsets delay the brightness change; negative apply it before sunrise/sunset.</small><br><br>
   <input type="submit" value="Save and Reboot">
 </form>
 <p>After saving, the device will reboot and connect to your WiFi.</p>
@@ -101,6 +157,10 @@ String getWifiHtmlPage() {
   prefs.begin("config", true); // Read-only
   String savedZip = prefs.getString("zip", "");
   String savedApiKey = prefs.getString("apiKey", "");
+  int savedDayBrightness = clampPercentage(prefs.getInt("dayBright", 100));
+  int savedNightBrightness = clampPercentage(prefs.getInt("nightBright", 10));
+  int savedSunriseOffset = clampOffsetMinutes(prefs.getInt("sunriseOffset", 0));
+  int savedSunsetOffset = clampOffsetMinutes(prefs.getInt("sunsetOffset", 0));
   prefs.end();
 
   String html = R"rawliteral(
@@ -113,6 +173,11 @@ String getWifiHtmlPage() {
 <form action="/save-config" method="POST">
   ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
   OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
+  Day Brightness (0-100%): <input type="number" name="dayBrightness" min="0" max="100" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
+  Night Brightness (0-100%): <input type="number" name="nightBrightness" min="0" max="100" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
+  Sunrise Offset (minutes): <input type="number" name="sunriseOffset" min="-720" max="720" value=")rawliteral" + String(savedSunriseOffset) + R"rawliteral("><br>
+  Sunset Offset (minutes): <input type="number" name="sunsetOffset" min="-720" max="720" value=")rawliteral" + String(savedSunsetOffset) + R"rawliteral("><br>
+  <small>Positive offsets delay the brightness change; negative apply it before sunrise/sunset.</small><br><br>
   <input type="submit" value="Save and Reboot">
 </form>
 <p>After saving, the device will reboot to apply changes.</p>
@@ -132,21 +197,34 @@ String getIpLocation();
 String getWeatherData(float lat, float lon);
 void displayWeatherAndTime(String jsonData, String cityName);
 void initTime(long offset);
+void startScreensaver();
+void updateScreensaver();
+void randomizeLifeGrid();
+void stepLifeGeneration();
+void drawLifeGrid();
 
 void setup() {
   // Initialize serial for debugging
   Serial.begin(115200);
   delay(1000);
   Serial.println("Starting VFD weather and time display...");
+  randomSeed(esp_random());
 
   // Initialize NVS for initial loads
   prefs.begin("config", false);
   apiKey = prefs.getString("apiKey", ""); // Load or empty
+  dayBrightnessPercent = prefs.getInt("dayBright", 50);
+  nightBrightnessPercent = prefs.getInt("nightBright", 1);
+  sunriseOffsetMinutes = prefs.getInt("sunriseOffset", 0);
+  sunsetOffsetMinutes = prefs.getInt("sunsetOffset", 0);
+  refreshContrastLevels();
 
   // Initialize VFD display
   u8g2.begin();
   u8g2.setFontMode(1);
   u8g2.setBitmapMode(1); // Transparent as per UI editor
+  u8g2.setContrast(dayContrast);
+  currentBrightness = dayContrast;
 
   // Load saved WiFi credentials
   String savedSsid = prefs.getString("ssid", "");
@@ -181,7 +259,12 @@ void setup() {
     server.on("/save-config", HTTP_POST, []() {
       String zip = server.arg("zip");
       String newApiKey = server.arg("apiKey");
+      int dayBrightnessInput = clampPercentage(server.arg("dayBrightness").toInt());
+      int nightBrightnessInput = clampPercentage(server.arg("nightBrightness").toInt());
+      int sunriseOffsetInput = clampOffsetMinutes(server.arg("sunriseOffset").toInt());
+      int sunsetOffsetInput = clampOffsetMinutes(server.arg("sunsetOffset").toInt());
       Serial.println("Saving config: ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
+      Serial.println("Brightness: day=" + String(dayBrightnessInput) + "%, night=" + String(nightBrightnessInput) + "%, offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
       prefs.begin("config", false);
       prefs.putString("zip", zip);
       if (zip.length() > 0) {
@@ -190,6 +273,10 @@ void setup() {
         prefs.remove("city");
       }
       prefs.putString("apiKey", newApiKey);
+      prefs.putInt("dayBright", dayBrightnessInput);
+      prefs.putInt("nightBright", nightBrightnessInput);
+      prefs.putInt("sunriseOffset", sunriseOffsetInput);
+      prefs.putInt("sunsetOffset", sunsetOffsetInput);
       delay(100); // Ensure NVS write
       prefs.end();
       server.send(200, "text/html", "<h1>Settings Saved! Rebooting in 3 seconds...</h1><p>Refresh after reboot.</p>");
@@ -255,7 +342,7 @@ void setup() {
 void displayIpAddress(String ip) {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_profont12_tr);
-  String displayText = "IP: " + ip;
+  String displayText = "Config: " + ip +"/config";
   int textWidth = u8g2.getStrWidth(displayText.c_str());
   int textX = (256 - textWidth) / 2; // Center on 256px display
   u8g2.drawStr(textX, 30, displayText.c_str());
@@ -270,8 +357,9 @@ void loop() {
     delay(100);
   } else {
     server.handleClient(); // Handle /config requests
+    unsigned long nowMillis = millis();
     // Update weather data every 2 minutes (location is cached, no refetch)
-    if (millis() - lastWeatherUpdate >= weatherUpdateInterval) {
+    if (nowMillis - lastWeatherUpdate >= weatherUpdateInterval) {
       prefs.begin("config", true);
       float lat = prefs.getFloat("lat", 42.0345);
       float lon = prefs.getFloat("lon", -93.6200);
@@ -281,9 +369,31 @@ void loop() {
       lastWeatherUpdate = millis();
     }
 
-    // Update display every 100ms for smoother timing
-    displayWeatherAndTime(cachedWeatherData, cachedCityName);
-    delay(100);
+    if (!screensaverActive) {
+      struct tm timeinfo;
+      if (getLocalTime(&timeinfo)) {
+        bool onScheduledMinute = (timeinfo.tm_min % 10 == 0);
+        bool withinStartWindow = (timeinfo.tm_sec < 2);
+        bool newSlot = (timeinfo.tm_min != lastScreensaverMinute) || (timeinfo.tm_hour != lastScreensaverHour);
+        if (onScheduledMinute && withinStartWindow && newSlot) {
+          startScreensaver();
+          lastScreensaverMinute = timeinfo.tm_min;
+          lastScreensaverHour = timeinfo.tm_hour;
+        }
+      }
+    }
+
+    if (screensaverActive) {
+      updateScreensaver();
+      if (!screensaverActive) {
+        phaseStartTime = millis(); // Reset scroll timing after screensaver ends
+      }
+      delay(60);
+    } else {
+      // Update display every 100ms for smoother timing
+      displayWeatherAndTime(cachedWeatherData, cachedCityName);
+      delay(100);
+    }
   }
 }
 
@@ -303,12 +413,21 @@ void setupConfigPortal() {
     String pass = server.arg("pass");
     String zip = server.arg("zip");
     String newApiKey = server.arg("apiKey");
+    int dayBrightnessInput = clampPercentage(server.arg("dayBrightness").toInt());
+    int nightBrightnessInput = clampPercentage(server.arg("nightBrightness").toInt());
+    int sunriseOffsetInput = clampOffsetMinutes(server.arg("sunriseOffset").toInt());
+    int sunsetOffsetInput = clampOffsetMinutes(server.arg("sunsetOffset").toInt());
     Serial.println("Saving config: SSID=" + ssid + ", ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
+    Serial.println("Brightness: day=" + String(dayBrightnessInput) + "%, night=" + String(nightBrightnessInput) + "%, offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
     prefs.begin("config", false);
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
     prefs.putString("zip", zip);
     prefs.putString("apiKey", newApiKey);
+    prefs.putInt("dayBright", dayBrightnessInput);
+    prefs.putInt("nightBright", nightBrightnessInput);
+    prefs.putInt("sunriseOffset", sunriseOffsetInput);
+    prefs.putInt("sunsetOffset", sunsetOffsetInput);
     delay(100); // Ensure NVS write
     prefs.end();
 
@@ -431,6 +550,92 @@ String getWeatherData(float lat, float lon) {
   return payload;
 }
 
+void randomizeLifeGrid() {
+  for (int row = 0; row < LIFE_ROWS; row++) {
+    for (int col = 0; col < LIFE_COLS; col++) {
+      lifeGrid[row][col] = (random(0, 100) < 35); // ~35% alive
+    }
+  }
+}
+
+void drawLifeGrid() {
+  u8g2.clearBuffer();
+  u8g2.setDrawColor(1);
+  for (int row = 0; row < LIFE_ROWS; row++) {
+    for (int col = 0; col < LIFE_COLS; col++) {
+      if (lifeGrid[row][col]) {
+        u8g2.drawBox(col * LIFE_CELL_WIDTH, row * LIFE_CELL_HEIGHT, LIFE_CELL_WIDTH, LIFE_CELL_HEIGHT);
+      }
+    }
+  }
+  u8g2.sendBuffer();
+}
+
+void stepLifeGeneration() {
+  bool changed = false;
+  bool anyAlive = false;
+
+  for (int row = 0; row < LIFE_ROWS; row++) {
+    for (int col = 0; col < LIFE_COLS; col++) {
+      int neighbors = 0;
+      for (int dr = -1; dr <= 1; dr++) {
+        for (int dc = -1; dc <= 1; dc++) {
+          if (dr == 0 && dc == 0) {
+            continue;
+          }
+          int r = (row + dr + LIFE_ROWS) % LIFE_ROWS;
+          int c = (col + dc + LIFE_COLS) % LIFE_COLS;
+          if (lifeGrid[r][c]) {
+            neighbors++;
+          }
+        }
+      }
+      bool current = lifeGrid[row][col];
+      bool next = (!current && neighbors == 3) || (current && (neighbors == 2 || neighbors == 3));
+      lifeBuffer[row][col] = next;
+      if (next) {
+        anyAlive = true;
+      }
+      if (next != current) {
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed || !anyAlive) {
+    randomizeLifeGrid();
+    return;
+  }
+
+  for (int row = 0; row < LIFE_ROWS; row++) {
+    for (int col = 0; col < LIFE_COLS; col++) {
+      lifeGrid[row][col] = lifeBuffer[row][col];
+    }
+  }
+}
+
+void startScreensaver() {
+  screensaverActive = true;
+  screensaverStartMillis = millis();
+  lastLifeStepMillis = screensaverStartMillis;
+  randomizeLifeGrid();
+  drawLifeGrid();
+}
+
+void updateScreensaver() {
+  unsigned long now = millis();
+  if (now - screensaverStartMillis >= SCREENSAVER_DURATION_MS) {
+    screensaverActive = false;
+    return;
+  }
+
+  if (now - lastLifeStepMillis >= LIFE_STEP_INTERVAL_MS) {
+    lastLifeStepMillis = now;
+    stepLifeGeneration();
+    drawLifeGrid();
+  }
+}
+
 void initTime(long offset) {
   configTime(offset, 0, ntpServer);
   Serial.print("Syncing time with offset: ");
@@ -496,6 +701,35 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   snprintf(humidityStr, sizeof(humidityStr), "%.0f%%", humidity);
   char windSpeedStr[8];
   snprintf(windSpeedStr, sizeof(windSpeedStr), "%.0fmph", windSpeedMph);
+
+  // Auto-adjust brightness using sunrise/sunset data
+  time_t epochNow = time(nullptr);
+  time_t sunriseTime = static_cast<time_t>(doc["current"]["sunrise"] | 0L);
+  if (sunriseTime == 0) {
+    sunriseTime = static_cast<time_t>(doc["daily"][0]["sunrise"] | 0L);
+  }
+  time_t sunsetTime = static_cast<time_t>(doc["current"]["sunset"] | 0L);
+  if (sunsetTime == 0) {
+    sunsetTime = static_cast<time_t>(doc["daily"][0]["sunset"] | 0L);
+  }
+  if (epochNow > 0 && sunriseTime > 0 && sunsetTime > 0) {
+    time_t effectiveSunrise = sunriseTime + static_cast<time_t>(sunriseOffsetMinutes) * 60;
+    time_t effectiveSunset = sunsetTime + static_cast<time_t>(sunsetOffsetMinutes) * 60;
+    bool isDaylight;
+    if (effectiveSunrise == effectiveSunset) {
+      isDaylight = true; // Avoid divide by zero logic if offsets overlap
+    } else if (effectiveSunrise < effectiveSunset) {
+      isDaylight = (epochNow >= effectiveSunrise && epochNow < effectiveSunset);
+    } else {
+      // Handle polar edge cases where sunset rolls past midnight
+      isDaylight = (epochNow >= effectiveSunrise || epochNow < effectiveSunset);
+    }
+    uint8_t targetBrightness = isDaylight ? dayContrast : nightContrast;
+    if (targetBrightness != currentBrightness) {
+      u8g2.setContrast(targetBrightness);
+      currentBrightness = targetBrightness;
+    }
+  }
 
   // Get time
   struct tm timeinfo;
