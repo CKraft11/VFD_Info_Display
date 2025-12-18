@@ -27,6 +27,11 @@ const String ipApiUrl = "/json/";
 // NTP server
 const char* ntpServer = "pool.ntp.org";
 
+// Default location fallback (Ames, Iowa)
+const float DEFAULT_LAT = 42.0345f;
+const float DEFAULT_LON = -93.6200f;
+const char* DEFAULT_CITY = "Ames";
+
 // Config portal
 WebServer server(80);
 bool inConfigMode = false;
@@ -52,42 +57,28 @@ const unsigned long scrollRightDuration = 5000; // Scroll right for 5 seconds
 const unsigned long scrollDelay = scrollLeftDuration + scrollRightDuration; // Total scroll time
 const unsigned long cycleTime = staticDelay + scrollDelay; // Total cycle 18 seconds
 
-// Display brightness configuration (percentages and offsets stored in NVS)
-int dayBrightnessPercent = 100;
-int nightBrightnessPercent = 10;
+// Display brightness configuration (0-255 scale) and offsets stored in NVS
+int dayBrightness = 255;
+int nightBrightness = 26; // ~10% of full brightness by default
 int sunriseOffsetMinutes = 0;
 int sunsetOffsetMinutes = 0;
-uint8_t dayContrast = 255;
-uint8_t nightContrast = 26; // ~10% of full brightness by default
 uint8_t currentBrightness = 255;
 
-static inline int clampPercentage(int value) {
-  return constrain(value, 0, 100);
-}
+static inline int clampBrightness(int value) { return constrain(value, 0, 255); }
+static inline int clampOffsetMinutes(int value) { return constrain(value, -720, 720); } // Allow up to +/-12 hours
 
-static inline int clampOffsetMinutes(int value) {
-  return constrain(value, -720, 720); // Allow up to +/-12 hours
-}
-
-static inline uint8_t percentToContrast(int percent) {
-  percent = clampPercentage(percent);
-  return static_cast<uint8_t>((percent * 255 + 50) / 100);
-}
-
-static inline void refreshContrastLevels() {
-  dayBrightnessPercent = clampPercentage(dayBrightnessPercent);
-  nightBrightnessPercent = clampPercentage(nightBrightnessPercent);
+static inline void refreshBrightnessConfig() {
+  dayBrightness = clampBrightness(dayBrightness);
+  nightBrightness = clampBrightness(nightBrightness);
   sunriseOffsetMinutes = clampOffsetMinutes(sunriseOffsetMinutes);
   sunsetOffsetMinutes = clampOffsetMinutes(sunsetOffsetMinutes);
-  dayContrast = percentToContrast(dayBrightnessPercent);
-  nightContrast = percentToContrast(nightBrightnessPercent);
 }
 
 // Screensaver (Conway's Game of Life) configuration
-const uint8_t LIFE_COLS = 64;
-const uint8_t LIFE_ROWS = 10;
-const uint8_t LIFE_CELL_WIDTH = 4;
-const uint8_t LIFE_CELL_HEIGHT = 5;
+const uint8_t LIFE_COLS = 128;
+const uint8_t LIFE_ROWS = 25;
+const uint8_t LIFE_CELL_WIDTH = 2;
+const uint8_t LIFE_CELL_HEIGHT = 2;
 const unsigned long SCREENSAVER_DURATION_MS = 20000;      // 20 seconds
 const unsigned long LIFE_STEP_INTERVAL_MS = 120;          // Update rate
 bool screensaverActive = false;
@@ -120,8 +111,8 @@ String getApHtmlPage() {
   String savedPass = prefs.getString("pass", "");
   String savedZip = prefs.getString("zip", "");
   String savedApiKey = prefs.getString("apiKey", "");
-  int savedDayBrightness = clampPercentage(prefs.getInt("dayBright", 100));
-  int savedNightBrightness = clampPercentage(prefs.getInt("nightBright", 10));
+  int savedDayBrightness = clampBrightness(prefs.getInt("dayBright", 255));
+  int savedNightBrightness = clampBrightness(prefs.getInt("nightBright", 26));
   int savedSunriseOffset = clampOffsetMinutes(prefs.getInt("sunriseOffset", 0));
   int savedSunsetOffset = clampOffsetMinutes(prefs.getInt("sunsetOffset", 0));
   prefs.end();
@@ -138,8 +129,8 @@ String getApHtmlPage() {
   Password: <input type="password" name="pass" value=")rawliteral" + savedPass + R"rawliteral(" required><br><br>
   ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
   OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
-  Day Brightness (0-100%): <input type="number" name="dayBrightness" min="0" max="100" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
-  Night Brightness (0-100%): <input type="number" name="nightBrightness" min="0" max="100" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
+  Day Brightness (0-255): <input type="number" name="dayBrightness" min="0" max="255" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
+  Night Brightness (0-255): <input type="number" name="nightBrightness" min="0" max="255" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
   Sunrise Offset (minutes): <input type="number" name="sunriseOffset" min="-720" max="720" value=")rawliteral" + String(savedSunriseOffset) + R"rawliteral("><br>
   Sunset Offset (minutes): <input type="number" name="sunsetOffset" min="-720" max="720" value=")rawliteral" + String(savedSunsetOffset) + R"rawliteral("><br>
   <small>Positive offsets delay the brightness change; negative apply it before sunrise/sunset.</small><br><br>
@@ -157,8 +148,8 @@ String getWifiHtmlPage() {
   prefs.begin("config", true); // Read-only
   String savedZip = prefs.getString("zip", "");
   String savedApiKey = prefs.getString("apiKey", "");
-  int savedDayBrightness = clampPercentage(prefs.getInt("dayBright", 100));
-  int savedNightBrightness = clampPercentage(prefs.getInt("nightBright", 10));
+  int savedDayBrightness = clampBrightness(prefs.getInt("dayBright", 255));
+  int savedNightBrightness = clampBrightness(prefs.getInt("nightBright", 26));
   int savedSunriseOffset = clampOffsetMinutes(prefs.getInt("sunriseOffset", 0));
   int savedSunsetOffset = clampOffsetMinutes(prefs.getInt("sunsetOffset", 0));
   prefs.end();
@@ -173,8 +164,8 @@ String getWifiHtmlPage() {
 <form action="/save-config" method="POST">
   ZIP Code (optional): <input type="text" name="zip" value=")rawliteral" + savedZip + R"rawliteral(" placeholder="e.g., 12345"><br><br>
   OpenWeatherMap API Key (optional): <input type="text" name="apiKey" value=")rawliteral" + savedApiKey + R"rawliteral(" placeholder="e.g., 32-char key"><br><br>
-  Day Brightness (0-100%): <input type="number" name="dayBrightness" min="0" max="100" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
-  Night Brightness (0-100%): <input type="number" name="nightBrightness" min="0" max="100" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
+  Day Brightness (0-255): <input type="number" name="dayBrightness" min="0" max="255" value=")rawliteral" + String(savedDayBrightness) + R"rawliteral(" required><br><br>
+  Night Brightness (0-255): <input type="number" name="nightBrightness" min="0" max="255" value=")rawliteral" + String(savedNightBrightness) + R"rawliteral(" required><br><br>
   Sunrise Offset (minutes): <input type="number" name="sunriseOffset" min="-720" max="720" value=")rawliteral" + String(savedSunriseOffset) + R"rawliteral("><br>
   Sunset Offset (minutes): <input type="number" name="sunsetOffset" min="-720" max="720" value=")rawliteral" + String(savedSunsetOffset) + R"rawliteral("><br>
   <small>Positive offsets delay the brightness change; negative apply it before sunrise/sunset.</small><br><br>
@@ -213,18 +204,18 @@ void setup() {
   // Initialize NVS for initial loads
   prefs.begin("config", false);
   apiKey = prefs.getString("apiKey", ""); // Load or empty
-  dayBrightnessPercent = prefs.getInt("dayBright", 50);
-  nightBrightnessPercent = prefs.getInt("nightBright", 1);
+  dayBrightness = prefs.getInt("dayBright", 255);
+  nightBrightness = prefs.getInt("nightBright", 26);
   sunriseOffsetMinutes = prefs.getInt("sunriseOffset", 0);
   sunsetOffsetMinutes = prefs.getInt("sunsetOffset", 0);
-  refreshContrastLevels();
+  refreshBrightnessConfig();
 
   // Initialize VFD display
   u8g2.begin();
   u8g2.setFontMode(1);
   u8g2.setBitmapMode(1); // Transparent as per UI editor
-  u8g2.setContrast(dayContrast);
-  currentBrightness = dayContrast;
+  u8g2.setContrast(dayBrightness);
+  currentBrightness = dayBrightness;
 
   // Load saved WiFi credentials
   String savedSsid = prefs.getString("ssid", "");
@@ -259,12 +250,12 @@ void setup() {
     server.on("/save-config", HTTP_POST, []() {
       String zip = server.arg("zip");
       String newApiKey = server.arg("apiKey");
-      int dayBrightnessInput = clampPercentage(server.arg("dayBrightness").toInt());
-      int nightBrightnessInput = clampPercentage(server.arg("nightBrightness").toInt());
+      int dayBrightnessInput = clampBrightness(server.arg("dayBrightness").toInt());
+      int nightBrightnessInput = clampBrightness(server.arg("nightBrightness").toInt());
       int sunriseOffsetInput = clampOffsetMinutes(server.arg("sunriseOffset").toInt());
       int sunsetOffsetInput = clampOffsetMinutes(server.arg("sunsetOffset").toInt());
       Serial.println("Saving config: ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
-      Serial.println("Brightness: day=" + String(dayBrightnessInput) + "%, night=" + String(nightBrightnessInput) + "%, offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
+      Serial.println("Brightness: day=" + String(dayBrightnessInput) + ", night=" + String(nightBrightnessInput) + ", offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
       prefs.begin("config", false);
       prefs.putString("zip", zip);
       if (zip.length() > 0) {
@@ -308,9 +299,9 @@ void setup() {
 
     // Load cached lat/lon/city
     prefs.begin("config", true); // Read-only
-    float lat = prefs.getFloat("lat", 42.0345);  // Ames fallback
-    float lon = prefs.getFloat("lon", -93.6200);
-    cachedCityName = prefs.getString("city", "Ames");
+    float lat = prefs.getFloat("lat", DEFAULT_LAT);  // Ames fallback
+    float lon = prefs.getFloat("lon", DEFAULT_LON);
+    cachedCityName = prefs.getString("city", DEFAULT_CITY);
     prefs.end();
 
     // Initialize scrolling phase
@@ -361,9 +352,9 @@ void loop() {
     // Update weather data every 2 minutes (location is cached, no refetch)
     if (nowMillis - lastWeatherUpdate >= weatherUpdateInterval) {
       prefs.begin("config", true);
-      float lat = prefs.getFloat("lat", 42.0345);
-      float lon = prefs.getFloat("lon", -93.6200);
-      cachedCityName = prefs.getString("city", "Ames");
+      float lat = prefs.getFloat("lat", DEFAULT_LAT);
+      float lon = prefs.getFloat("lon", DEFAULT_LON);
+      cachedCityName = prefs.getString("city", DEFAULT_CITY);
       prefs.end();
       cachedWeatherData = getWeatherData(lat, lon);
       lastWeatherUpdate = millis();
@@ -413,12 +404,12 @@ void setupConfigPortal() {
     String pass = server.arg("pass");
     String zip = server.arg("zip");
     String newApiKey = server.arg("apiKey");
-    int dayBrightnessInput = clampPercentage(server.arg("dayBrightness").toInt());
-    int nightBrightnessInput = clampPercentage(server.arg("nightBrightness").toInt());
+    int dayBrightnessInput = clampBrightness(server.arg("dayBrightness").toInt());
+    int nightBrightnessInput = clampBrightness(server.arg("nightBrightness").toInt());
     int sunriseOffsetInput = clampOffsetMinutes(server.arg("sunriseOffset").toInt());
     int sunsetOffsetInput = clampOffsetMinutes(server.arg("sunsetOffset").toInt());
     Serial.println("Saving config: SSID=" + ssid + ", ZIP=" + zip + ", APIKey=" + (newApiKey.length() > 0 ? "****" : "empty"));
-    Serial.println("Brightness: day=" + String(dayBrightnessInput) + "%, night=" + String(nightBrightnessInput) + "%, offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
+    Serial.println("Brightness: day=" + String(dayBrightnessInput) + ", night=" + String(nightBrightnessInput) + ", offsets sunrise=" + String(sunriseOffsetInput) + "m, sunset=" + String(sunsetOffsetInput) + "m");
     prefs.begin("config", false);
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
@@ -489,12 +480,12 @@ void fetchLocationFromIP() {
   } else {
     Serial.println("IP fetch failed, using Ames fallback");
     prefs.begin("config", false);
-    prefs.putFloat("lat", 42.0345);
-    prefs.putFloat("lon", -93.6200);
-    prefs.putString("city", "Ames");
+    prefs.putFloat("lat", DEFAULT_LAT);
+    prefs.putFloat("lon", DEFAULT_LON);
+    prefs.putString("city", DEFAULT_CITY);
     delay(100); // Ensure NVS write
     prefs.end();
-    cachedCityName = "Ames";
+    cachedCityName = DEFAULT_CITY;
   }
 }
 
@@ -724,7 +715,7 @@ void displayWeatherAndTime(String jsonData, String cityName) {
       // Handle polar edge cases where sunset rolls past midnight
       isDaylight = (epochNow >= effectiveSunrise || epochNow < effectiveSunset);
     }
-    uint8_t targetBrightness = isDaylight ? dayContrast : nightContrast;
+    uint8_t targetBrightness = isDaylight ? static_cast<uint8_t>(dayBrightness) : static_cast<uint8_t>(nightBrightness);
     if (targetBrightness != currentBrightness) {
       u8g2.setContrast(targetBrightness);
       currentBrightness = targetBrightness;
@@ -838,18 +829,26 @@ void displayWeatherAndTime(String jsonData, String cityName) {
   u8g2.setDrawColor(1);
   u8g2.drawLine(58, 26, 184, 26);
 
+  bool hideUnits = (tempHighF >= 100.0 || tempHighF <= -10.0 || tempLowF >= 100.0 || tempLowF <= -10.0);
+  bool showHighUnit = !hideUnits;
+  bool showLowUnit = !hideUnits;
+
   u8g2.drawXBM(134, 29, 5, 7, image_arrow_up_bits);
   u8g2.setFont(u8g2_font_profont11_tr);
   u8g2.drawUTF8(141, 36, tempHighStr);
-  int highTempX = 141 + u8g2.getStrWidth(tempHighStr) + 3;
-  u8g2.drawCircle(highTempX, 29, 1);
-  u8g2.drawUTF8(highTempX + 4, 36, "F");
+  if (showHighUnit) {
+    int highTempX = 141 + u8g2.getStrWidth(tempHighStr) + 3;
+    u8g2.drawCircle(highTempX, 29, 1);
+    u8g2.drawUTF8(highTempX + 4, 36, "F");
+  }
 
   u8g2.drawXBM(134, 40, 5, 7, image_arrow_down_bits);
   u8g2.drawUTF8(141, 47, tempLowStr);
-  int lowTempX = 141 + u8g2.getStrWidth(tempLowStr) + 3;
-  u8g2.drawCircle(lowTempX, 40, 1);
-  u8g2.drawUTF8(lowTempX + 4, 47, "F");
+  if (showLowUnit) {
+    int lowTempX = 141 + u8g2.getStrWidth(tempLowStr) + 3;
+    u8g2.drawCircle(lowTempX, 40, 1);
+    u8g2.drawUTF8(lowTempX + 4, 47, "F");
+  }
 
   u8g2.drawFrame(3, 3, 50, 44);
   u8g2.drawBox(3, 3, 50, 13);
