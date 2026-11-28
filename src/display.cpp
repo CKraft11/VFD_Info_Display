@@ -5,6 +5,7 @@
 #include <sys/time.h>
 
 #include "icons.h"
+#include "vfd_fonts.h"
 #include "net.h"
 
 namespace {
@@ -123,9 +124,46 @@ const unsigned char* pickIcon(const char* main, int& w, int& h) {
 }
 
 // Home screen layout
-constexpr int TIME_RIGHT = 98;        // the big time is right-aligned to this x
+constexpr int TIME_RIGHT = 94;        // the big time is right-aligned to this x
 constexpr int DIVIDER_X = 124;        // dotted line between clock and weather
 constexpr uint32_t STALE_AFTER_MIN = 15;  // weather older than this is flagged
+
+// ---- VFD fonts (see fonts/*.txt and tools/fonts/build_fonts.py)
+
+const VfdGlyph* glyphFor(const VfdFont& f, char c) {
+  uint8_t u = (uint8_t)c;
+  if (u < 32 || u > 127) u = '?';
+  return &f.glyphs[u - 32];
+}
+
+// Width from the pen start to the right edge of the last lit pixel.
+int textWidth(const VfdFont& f, const char* s) {
+  int pen = 0, right = 0;
+  for (; *s; s++) {
+    const VfdGlyph* g = glyphFor(f, *s);
+    if (g->w) right = pen + g->x + g->w;
+    pen += g->adv;
+  }
+  return right;
+}
+
+// Draws in the current draw colour (so it also works on inverted bars). Returns the pen x after the text.
+int drawText(const VfdFont& f, int x, int baseline, const char* s) {
+  for (; *s; s++) {
+    const VfdGlyph* g = glyphFor(f, *s);
+    if (g->w) u8g2.drawXBM(x + g->x, baseline - g->top, g->w, g->h, f.bits + g->offset);
+    x += g->adv;
+  }
+  return x;
+}
+
+int drawTextRight(const VfdFont& f, int xRight, int baseline, const char* s) {
+  return drawText(f, xRight - textWidth(f, s), baseline, s);
+}
+
+int drawTextCenter(const VfdFont& f, int cx, int baseline, const char* s) {
+  return drawText(f, cx - textWidth(f, s) / 2, baseline, s);
+}
 
 // Text that doesn't fit its box: holds, scrolls left until the end is visible, holds, jumps back.
 struct Marquee {
@@ -133,15 +171,14 @@ struct Marquee {
   String text;
   uint32_t start = 0, lastDraw = 0;
 
-  void draw(const String& t, int x0, int x1, int baseline) {
+  void draw(const VfdFont& f, const String& t, int x0, int x1, int baseline) {
     uint32_t now = millis();
     if (t != text || now - lastDraw > 1000) {  // new text, or we're back from the screensaver
       text = t;
       start = now;
     }
     lastDraw = now;
-    int width = u8g2.getStrWidth(text.c_str());
-    int overflow = width - (x1 - x0);
+    int overflow = textWidth(f, text.c_str()) - (x1 - x0);
     int offset = 0;
     if (overflow > 0) {
       uint32_t scrollMs = overflow * 1000 / PX_PER_S;
@@ -153,7 +190,7 @@ struct Marquee {
       }
     }
     u8g2.setClipWindow(x0, 0, x1, 50);
-    u8g2.drawStr(x0 - offset, baseline, text.c_str());
+    drawText(f, x0 - offset, baseline, text.c_str());
     u8g2.setMaxClipWindow();
   }
 };
@@ -300,11 +337,12 @@ void drawClock(const SysStatus& s) {
   gmtime_r(&local, &t);
   bool colonOn = tv.tv_usec < 500000;
 
-  char hh[3], mm[3], ss[3], date[16];
+  char hh[3], mm[3], ss[3], hhmm[6], date[16];
   int h12 = t.tm_hour % 12;
   snprintf(hh, sizeof(hh), "%d", h12 ? h12 : 12);
   snprintf(mm, sizeof(mm), "%02d", t.tm_min);
   snprintf(ss, sizeof(ss), "%02d", t.tm_sec);
+  snprintf(hhmm, sizeof(hhmm), "%s:%s", hh, mm);
   strftime(date, sizeof(date), "%a %b %d", &t);
   for (char* p = date; *p; p++) *p = toupper(*p);
 
@@ -315,24 +353,21 @@ void drawClock(const SysStatus& s) {
   u8g2.clearBuffer();
 
   // ---- left: time, seconds, AM/PM, date
-  u8g2.setFont(u8g2_font_profont29_tr);
-  int hw = u8g2.getStrWidth(hh), cw = u8g2.getStrWidth(":"), mw = u8g2.getStrWidth(mm);
-  int x = TIME_RIGHT - (hw + cw + mw + 4);
-  u8g2.drawStr(x, 28, hh);
-  x += hw + 2;
-  if (colonOn) u8g2.drawStr(x, 28, ":");
-  x += cw + 2;
-  u8g2.drawStr(x, 28, mm);
+  // Positions come from the full "h:mm" string so the blinking colon never shifts anything.
+  int x = TIME_RIGHT - textWidth(vfd_xl, hhmm);
+  x = drawText(vfd_xl, x, 35, hh);
+  int colonX = x;
+  x += glyphFor(vfd_xl, ':')->adv;
+  if (colonOn) drawText(vfd_xl, colonX, 35, ":");
+  drawText(vfd_xl, x, 35, mm);
 
-  u8g2.setFont(u8g2_font_profont12_tr);
-  u8g2.drawStr(TIME_RIGHT + 4, 17, ss);
-  u8g2.drawStr(TIME_RIGHT + 4, 28, t.tm_hour < 12 ? "AM" : "PM");
-  u8g2.drawStr(4, 46, date);
-  wifiGlyph(113, 45, s.wifiConnected);
+  drawText(vfd_m, TIME_RIGHT + 7, 17, ss);
+  drawText(vfd_s, TIME_RIGHT + 7, 35, t.tm_hour < 12 ? "AM" : "PM");
+  drawText(vfd_s, 4, 46, date);
+  wifiGlyph(113, 46, s.wifiConnected);
   dottedVLine(DIVIDER_X, 3, 47);
 
   // ---- right, top row: conditions now
-  u8g2.setFont(u8g2_font_profont22_tr);
   if (wx.valid) {
     int iw, ih;
     const unsigned char* icon = pickIcon(wx.main, iw, ih);
@@ -340,28 +375,27 @@ void drawClock(const SysStatus& s) {
   }
   char temp[8] = "--";
   if (wx.valid) snprintf(temp, sizeof(temp), "%.0f", wx.tempF);
-  int tx = 149, tw = u8g2.getStrWidth(temp);
-  u8g2.drawStr(tx, 17, temp);
-  int degX = tx + tw + 3;
-  u8g2.drawCircle(degX, 5, 2);
+  int tempEnd = 149 + textWidth(vfd_m, temp);
+  drawText(vfd_m, 149, 18, temp);
+  u8g2.drawCircle(tempEnd + 3, 4, 2);  // degree sign
+  tempEnd += 6;
 
-  char hi[6] = "--", lo[6] = "--", hum[8] = "--%", wind[10] = "--mph";
+  char hi[6] = "--", lo[6] = "--", hum[8] = "--%", wind[10] = "--MPH";
   if (wx.valid) {
     snprintf(hi, sizeof(hi), "%.0f", wx.highF);
     snprintf(lo, sizeof(lo), "%.0f", wx.lowF);
     snprintf(hum, sizeof(hum), "%.0f%%", wx.humidity);
-    snprintf(wind, sizeof(wind), "%.0fmph", wx.windMph);
+    snprintf(wind, sizeof(wind), "%.0fMPH", wx.windMph);
   }
-  u8g2.setFont(u8g2_font_profont11_tr);
-  int hx = max(180, degX + 6);
-  arrowGlyph(hx, 3, true);
-  u8g2.drawStr(hx + 7, 8, hi);
-  arrowGlyph(hx, 13, false);
-  u8g2.drawStr(hx + 7, 18, lo);
-  u8g2.drawXBM(206, 1, 5, 7, icon_drop_small);
-  u8g2.drawStr(214, 8, hum);
-  u8g2.drawXBM(205, 12, 7, 5, icon_wind_small);
-  u8g2.drawStr(214, 18, wind);
+  int hx = max(180, tempEnd + 3);
+  arrowGlyph(hx, 5, true);
+  drawText(vfd_s, hx + 7, 8, hi);
+  arrowGlyph(hx, 15, false);
+  drawText(vfd_s, hx + 7, 18, lo);
+  u8g2.drawXBM(206, 2, 5, 7, icon_drop_small);
+  drawText(vfd_s, 214, 8, hum);
+  u8g2.drawXBM(205, 14, 7, 5, icon_wind_small);
+  drawText(vfd_s, 214, 18, wind);
 
   // ---- right, bottom: next 12 hours, or a status banner when that can't be trusted
   String banner;
@@ -377,15 +411,13 @@ void drawClock(const SysStatus& s) {
     dottedHLine(129, 252, 22);
     char ago[32];
     snprintf(ago, sizeof(ago), "UPDATED %lu MIN AGO", (unsigned long)ageMin);
-    u8g2.setFont(u8g2_font_4x6_tr);
-    u8g2.drawStr(129, 30, ago);
+    drawText(vfd_s, 129, 30, ago);
   }
 
   if (banner.length()) {
     u8g2.drawBox(128, 35, W - 128, 13);
     u8g2.setDrawColor(0);
-    u8g2.setFont(u8g2_font_profont10_tr);
-    g_bannerMarquee.draw(banner, 131, W - 3, 45);
+    g_bannerMarquee.draw(vfd_s, banner, 131, W - 3, 44);
     u8g2.setDrawColor(1);
   } else if (wx.hourCount >= 2) {
     const int n = wx.hourCount, x0 = 130, colW = 10;
@@ -407,18 +439,17 @@ void drawClock(const SysStatus& s) {
       if (bh) u8g2.drawBox(px - 2, 42 - bh, 4, bh);
     }
 
-    // Labels with the temperature at each point: "NOW 69 ... 6P 62 ... 11P 55"
-    u8g2.setFont(u8g2_font_5x7_tr);
+    // Labels with the temperature at each point: "NOW 69 ... 6P 62 ... 11P 56"
     char hr[6], lbl[14];
     snprintf(lbl, sizeof(lbl), "NOW %d", wx.hourTempF[0]);
-    u8g2.drawStr(x0, 49, lbl);
+    drawText(vfd_s, x0, 49, lbl);
     int mid = n / 2;
     hourLabel(wx.hourStart + mid * 3600, s.utcOffset, hr, sizeof(hr));
     snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[mid]);
-    u8g2.drawStr(x0 + colW * mid + 5 - u8g2.getStrWidth(lbl) / 2, 49, lbl);
+    drawTextCenter(vfd_s, x0 + colW * mid + 5, 49, lbl);
     hourLabel(wx.hourStart + (n - 1) * 3600, s.utcOffset, hr, sizeof(hr));
     snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[n - 1]);
-    u8g2.drawStr(W - 1 - u8g2.getStrWidth(lbl), 49, lbl);
+    drawTextRight(vfd_s, W - 2, 49, lbl);
   }
 
   u8g2.sendBuffer();

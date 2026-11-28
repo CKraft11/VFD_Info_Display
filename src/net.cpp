@@ -20,6 +20,7 @@ constexpr time_t MIN_VALID_EPOCH = 1700000000;  // Nov 2023: anything earlier me
 Settings g_settings;
 Location g_location;
 volatile uint8_t g_lastDisconnectReason = 0;
+volatile uint8_t g_authFailures = 0;  // handshake/auth rejections during the current attempt
 
 // ---------------------------------------------------------------- helpers
 
@@ -67,6 +68,7 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       g_lastDisconnectReason = info.wifi_sta_disconnected.reason;
+      if (isAuthFailure(g_lastDisconnectReason)) g_authFailures++;
       Serial.printf("[wifi] disconnected, reason %u (%s)\n", g_lastDisconnectReason,
                     describeDisconnect(g_lastDisconnectReason));
       break;
@@ -205,6 +207,7 @@ bool connectWifi(char* why, size_t whyLen) {
 
   status::setMessage("Connecting to WiFi", "\"%s\"", ssid.c_str());
   g_lastDisconnectReason = 0;
+  g_authFailures = 0;
   WiFi.disconnect(false, false);
   delay(100);
   WiFi.begin(ssid.c_str(), g_settings.pass.isEmpty() ? nullptr : g_settings.pass.c_str());
@@ -226,8 +229,9 @@ bool connectWifi(char* why, size_t whyLen) {
     } else {
       status::setDetail("\"%s\" (not seen)  %lus", ssid.c_str(), elapsed);
     }
-    // A rejected password won't fix itself; don't sit out the whole timeout.
-    if (isAuthFailure(g_lastDisconnectReason) && elapsed >= 6) break;
+    // Mesh routers sometimes time out a handshake, so one rejection proves nothing;
+    // three in one attempt almost always means the password is wrong.
+    if (g_authFailures >= 3) break;
     delay(250);
   }
 
@@ -241,6 +245,8 @@ bool connectWifi(char* why, size_t whyLen) {
     snprintf(why, whyLen, "\"%s\" not found. Typo of \"%s\"?", ssid.c_str(), close.c_str());
   } else if (!rssi && (reason == 0 || reason == WIFI_REASON_NO_AP_FOUND || reason == 36)) {
     snprintf(why, whyLen, "\"%s\" not found", ssid.c_str());
+  } else if (isAuthFailure(reason) && g_authFailures < 3) {
+    snprintf(why, whyLen, "WiFi handshake failed");
   } else {
     snprintf(why, whyLen, "%s", describeDisconnect(reason));
   }
@@ -251,8 +257,14 @@ bool connectWifi(char* why, size_t whyLen) {
 // Keep trying the saved network; while it fails, run the setup hotspot.
 void connectWifiOrPortal() {
   char why[72];
+  int attempts = 0;
   while (!connectWifi(why, sizeof(why))) {
     Serial.printf("[wifi] failed: %s\n", why);
+    if (++attempts == 1) {  // one quick retry before falling back to the setup hotspot
+      status::setMessage("Retrying WiFi", "%s - trying again", why);
+      delay(2000);
+      continue;
+    }
     startHotspot(why);
     status::update([&](SysStatus& s) {
       s.mode = Mode::Portal;
