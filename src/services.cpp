@@ -127,11 +127,15 @@ bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long&
   day["summary"] = true;
   day["sunrise"] = true;
   day["sunset"] = true;
+  JsonObject hour = filter["hourly"][0].to<JsonObject>();
+  hour["dt"] = true;
+  hour["temp"] = true;
+  hour["pop"] = true;
 
   char url[256];
   snprintf(url, sizeof(url),
            "http://api.openweathermap.org/data/3.0/onecall?lat=%.4f&lon=%.4f"
-           "&exclude=minutely,hourly,alerts&units=metric&appid=%s",
+           "&exclude=minutely,alerts&units=metric&appid=%s",
            loc.lat, loc.lon, apiKey.c_str());
 
   JsonDocument doc;
@@ -160,6 +164,14 @@ bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long&
   strlcpy(w.summary, today["summary"] | "", sizeof(w.summary));
   w.sunrise = current["sunrise"] | (today["sunrise"] | 0L);
   w.sunset = current["sunset"] | (today["sunset"] | 0L);
+  JsonArray hourly = doc["hourly"];
+  w.hourStart = hourly[0]["dt"] | 0L;
+  for (JsonObject h : hourly) {
+    if (w.hourCount >= Weather::HOURS) break;
+    w.hourTempF[w.hourCount] = lroundf(cToF(h["temp"] | 0.0f));
+    w.hourPop[w.hourCount] = constrain(lroundf((h["pop"] | 0.0f) * 100), 0, 100);
+    w.hourCount++;
+  }
   out = w;
 
   if (doc["timezone_offset"].is<long>()) utcOffset = doc["timezone_offset"];

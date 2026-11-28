@@ -15,6 +15,9 @@ void drawBoot(const SysStatus& s);
 void drawPortal(const SysStatus& s, int hotspotClients, const char* savedSsid);
 void drawClock(const SysStatus& s);
 
+// Write the last frame to out as a PBM image (debug: send 's' over USB serial).
+void screenshot(Print& out);
+
 // Game of Life screensaver.
 void screensaverStart();
 void screensaverStep();

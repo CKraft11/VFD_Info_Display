@@ -122,6 +122,11 @@ void setup() {
 void loop() {
   portal::loop();
 
+  // USB debug console: 's' dumps the frame currently on the display.
+  while (Serial.available()) {
+    if (Serial.read() == 's') display::screenshot(Serial);
+  }
+
   if (portal::restartRequested()) {
     display::drawNotice("Settings saved", "Restarting...");
     delay(500);

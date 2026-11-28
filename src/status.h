@@ -17,6 +17,13 @@ struct Weather {
   char main[16] = "";       // OpenWeatherMap "main" condition, e.g. "Clouds"
   char summary[160] = "";   // daily[0].summary
   time_t sunrise = 0, sunset = 0;
+
+  // Next 12 hours, starting with the current hour.
+  static constexpr int HOURS = 12;
+  uint8_t hourCount = 0;
+  time_t hourStart = 0;        // UTC timestamp of hour 0
+  int16_t hourTempF[HOURS] = {};
+  uint8_t hourPop[HOURS] = {};  // chance of precipitation, 0-100
 };
 
 enum class Mode : uint8_t {

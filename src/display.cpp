@@ -122,49 +122,77 @@ const unsigned char* pickIcon(const char* main, int& w, int& h) {
   return icon_sun;  // Clear, plus mist/haze/etc.
 }
 
-// Text in the top-right corner: holds static, scrolls left off-screen, then back in from the right.
-struct Scroller {
-  static constexpr int X = 191, CLIP_W = W - X;
-  static constexpr uint32_t HOLD_MS = 5000, LEFT_MS = 15000, IN_MS = 5000;
-  String text;
-  uint32_t phaseStart = 0;
-  uint32_t lastDraw = 0;
+// Home screen layout
+constexpr int TIME_RIGHT = 98;        // the big time is right-aligned to this x
+constexpr int DIVIDER_X = 124;        // dotted line between clock and weather
+constexpr uint32_t STALE_AFTER_MIN = 15;  // weather older than this is flagged
 
-  void draw(const String& t, int y) {
+// Text that doesn't fit its box: holds, scrolls left until the end is visible, holds, jumps back.
+struct Marquee {
+  static constexpr uint32_t HOLD_MS = 3000, PX_PER_S = 20;
+  String text;
+  uint32_t start = 0, lastDraw = 0;
+
+  void draw(const String& t, int x0, int x1, int baseline) {
     uint32_t now = millis();
-    // Restart the cycle when the text changes or we haven't been drawn for a
-    // while (e.g. the screensaver just ended).
-    if (t != text || now - lastDraw > 1000) {
+    if (t != text || now - lastDraw > 1000) {  // new text, or we're back from the screensaver
       text = t;
-      phaseStart = now;
+      start = now;
     }
     lastDraw = now;
-
     int width = u8g2.getStrWidth(text.c_str());
-    int x = X;
-    if (width > CLIP_W) {
-      uint32_t e = now - phaseStart;
-      if (e >= HOLD_MS + LEFT_MS + IN_MS) {
-        phaseStart = now;
-      } else if (e >= HOLD_MS + LEFT_MS) {
-        float p = (e - HOLD_MS - LEFT_MS) / (float)IN_MS;
-        x = W - (int)(CLIP_W * p);
-      } else if (e >= HOLD_MS) {
-        float p = (e - HOLD_MS) / (float)LEFT_MS;
-        x = X - (int)(width * p);
+    int overflow = width - (x1 - x0);
+    int offset = 0;
+    if (overflow > 0) {
+      uint32_t scrollMs = overflow * 1000 / PX_PER_S;
+      uint32_t e = now - start;
+      if (e >= 2 * HOLD_MS + scrollMs) {
+        start = now;
+      } else if (e > HOLD_MS) {
+        offset = min<int>(overflow, (e - HOLD_MS) * PX_PER_S / 1000);
       }
     }
-    u8g2.setClipWindow(X, 0, W, 50);
-    u8g2.drawStr(x, y, text.c_str());
+    u8g2.setClipWindow(x0, 0, x1, 50);
+    u8g2.drawStr(x0 - offset, baseline, text.c_str());
     u8g2.setMaxClipWindow();
   }
 };
 
-Scroller g_scroller;
+Marquee g_bannerMarquee;
 
-void drawDegreeF(int x, int baseline, int circleY, int r) {
-  u8g2.drawCircle(x, circleY, r);
-  u8g2.drawStr(x + 4, baseline, "F");
+void dottedVLine(int x, int y0, int y1) {
+  for (int y = y0; y <= y1; y += 2) u8g2.drawPixel(x, y);
+}
+
+void dottedHLine(int x0, int x1, int y, int step = 2) {
+  for (int x = x0; x <= x1; x += step) u8g2.drawPixel(x, y);
+}
+
+void arrowGlyph(int x, int y, bool up) {  // 5x3 chevron, top-left at (x, y)
+  if (up) {
+    u8g2.drawLine(x, y + 2, x + 2, y);
+    u8g2.drawLine(x + 2, y, x + 4, y + 2);
+  } else {
+    u8g2.drawLine(x, y, x + 2, y + 2);
+    u8g2.drawLine(x + 2, y + 2, x + 4, y);
+  }
+}
+
+// Two arcs and a dot, bottom-centre at (cx, by). Slashed when disconnected.
+void wifiGlyph(int cx, int by, bool connected) {
+  u8g2.drawCircle(cx, by, 5, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+  u8g2.drawCircle(cx, by, 3, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+  u8g2.drawPixel(cx, by);
+  if (!connected) u8g2.drawLine(cx - 5, by + 1, cx + 5, by - 6);
+}
+
+// Local hour label like "4P" / "10A" for a UTC timestamp.
+void hourLabel(time_t utc, long offset, char* out, size_t len) {
+  time_t local = utc + offset;
+  struct tm t;
+  gmtime_r(&local, &t);
+  int h = t.tm_hour % 12;
+  snprintf(out, len, "%d%c", h ? h : 12, t.tm_hour < 12 ? 'A' : 'P');
 }
 
 // ---------------------------------------------------------------- Game of Life
@@ -272,128 +300,134 @@ void drawClock(const SysStatus& s) {
   gmtime_r(&local, &t);
   bool colonOn = tv.tv_usec < 500000;
 
-  char hh[3], mm[3], ss[3], ampm[3], monthDay[8], day[3];
-  strftime(hh, sizeof(hh), "%I", &t);
-  strftime(mm, sizeof(mm), "%M", &t);
-  strftime(ss, sizeof(ss), "%S", &t);
-  strftime(ampm, sizeof(ampm), "%p", &t);
-  strftime(monthDay, sizeof(monthDay), "%m %a", &t);
-  strftime(day, sizeof(day), "%d", &t);
+  char hh[3], mm[3], ss[3], date[16];
+  int h12 = t.tm_hour % 12;
+  snprintf(hh, sizeof(hh), "%d", h12 ? h12 : 12);
+  snprintf(mm, sizeof(mm), "%02d", t.tm_min);
+  snprintf(ss, sizeof(ss), "%02d", t.tm_sec);
+  strftime(date, sizeof(date), "%a %b %d", &t);
+  for (char* p = date; *p; p++) *p = toupper(*p);
 
   const Weather& wx = s.weather;
+  uint32_t ageMin = wx.valid ? (millis() - wx.fetchedAtMs) / 60000 : 0;
+  bool stale = wx.valid && (!s.wifiConnected || ageMin >= STALE_AFTER_MIN);
+
   u8g2.clearBuffer();
 
-  // Time HH:MM:SS
-  u8g2.setFont(u8g2_font_profont29_tr);
-  int colonW = u8g2.getStrWidth(":");
-  int x = 59;
-  u8g2.drawStr(x, 22, hh);
-  x += u8g2.getStrWidth(hh) + 2;
-  if (colonOn) u8g2.drawStr(x, 22, ":");
-  x += colonW + 2;
-  u8g2.drawStr(x, 22, mm);
-  x += u8g2.getStrWidth(mm) + 2;
-  if (colonOn) u8g2.drawStr(x, 22, ":");
-  x += colonW + 2;
-  u8g2.drawStr(x, 22, ss);
+  // ---- left: time, seconds, AM/PM, date
+  u8g2.setFont(u8g2_font_logisoso28_tn);
+  int hw = u8g2.getStrWidth(hh), cw = u8g2.getStrWidth(":"), mw = u8g2.getStrWidth(mm);
+  int x = TIME_RIGHT - (hw + cw + mw + 2);
+  u8g2.drawStr(x, 30, hh);
+  x += hw + 1;
+  if (colonOn) u8g2.drawStr(x, 30, ":");
+  x += cw + 1;
+  u8g2.drawStr(x, 30, mm);
 
-  // Current temperature, with tightened kerning around the decimal point.
-  u8g2.setFont(u8g2_font_profont17_tr);
-  if (!wx.valid) {
-    u8g2.drawStr(86, 43, "--");
-    drawDegreeF(86 + u8g2.getStrWidth("--") + 3, 43, 33, 2);
-  } else if (wx.tempF >= 0 && wx.tempF < 100) {
-    char str[8];
-    snprintf(str, sizeof(str), "%.1f", wx.tempF);
-    char* dot = strchr(str, '.');
-    char frac[2] = {dot ? dot[1] : '0', '\0'};
-    if (dot) *dot = '\0';
-    int tx = 86;
-    u8g2.drawStr(tx, 43, str);
-    tx += u8g2.getStrWidth(str) - 1;
-    u8g2.drawStr(tx, 43, ".");
-    tx += u8g2.getStrWidth(".") - 1;
-    u8g2.drawStr(tx, 43, frac);
-    tx += u8g2.getStrWidth(frac) + 3;
-    drawDegreeF(tx, 43, 33, 2);
-  } else {
-    char str[8];
-    snprintf(str, sizeof(str), "%.0f", wx.tempF);
-    u8g2.drawStr(86, 43, str);
-    drawDegreeF(86 + u8g2.getStrWidth(str), 43, 33, 2);
-  }
+  u8g2.setFont(u8g2_font_profont12_tr);
+  u8g2.drawStr(TIME_RIGHT + 4, 11, ss);
+  u8g2.drawStr(TIME_RIGHT + 4, 30, t.tm_hour < 12 ? "AM" : "PM");
+  u8g2.drawStr(4, 46, date);
+  wifiGlyph(113, 45, s.wifiConnected);
+  dottedVLine(DIVIDER_X, 3, 47);
 
+  // ---- right, top row: conditions now
+  u8g2.setFont(u8g2_font_profont22_tr);
   if (wx.valid) {
     int iw, ih;
     const unsigned char* icon = pickIcon(wx.main, iw, ih);
-    u8g2.drawXBM(169, 30, iw, ih, icon);
+    u8g2.drawXBM(129, 2, iw, ih, icon);
   }
-  u8g2.drawXBM(74, 30, 16, 16, icon_temperature);
+  char temp[8] = "--";
+  if (wx.valid) snprintf(temp, sizeof(temp), "%.0f", wx.tempF);
+  int tx = 149, tw = u8g2.getStrWidth(temp);
+  u8g2.drawStr(tx, 17, temp);
+  int degX = tx + tw + 3;
+  u8g2.drawCircle(degX, 5, 2);
 
-  // AM/PM badge
-  u8g2.drawBox(56, 26, 21, 21);
-  u8g2.setDrawColor(2);
-  u8g2.drawStr(58, 42, ampm);
-  u8g2.setDrawColor(1);
-  u8g2.drawLine(58, 26, 184, 26);
-
-  // High / low
-  char hi[8] = "--", lo[8] = "--";
-  bool showUnits = !wx.valid;
+  char hi[6] = "--", lo[6] = "--", hum[8] = "--%", wind[10] = "--mph";
   if (wx.valid) {
     snprintf(hi, sizeof(hi), "%.0f", wx.highF);
     snprintf(lo, sizeof(lo), "%.0f", wx.lowF);
-    showUnits = !(wx.highF >= 100 || wx.highF <= -10 || wx.lowF >= 100 || wx.lowF <= -10);
-  }
-  u8g2.setFont(u8g2_font_profont11_tr);
-  u8g2.drawXBM(134, 29, 5, 7, icon_arrow_up);
-  u8g2.drawStr(141, 36, hi);
-  if (showUnits) {
-    int hx = 141 + u8g2.getStrWidth(hi) + 3;
-    u8g2.drawCircle(hx, 29, 1);
-    u8g2.drawStr(hx + 4, 36, "F");
-  }
-  u8g2.drawXBM(134, 40, 5, 7, icon_arrow_down);
-  u8g2.drawStr(141, 47, lo);
-  if (showUnits) {
-    int lx = 141 + u8g2.getStrWidth(lo) + 3;
-    u8g2.drawCircle(lx, 40, 1);
-    u8g2.drawStr(lx + 4, 47, "F");
-  }
-
-  // Calendar block
-  u8g2.drawFrame(3, 3, 50, 44);
-  u8g2.drawBox(3, 3, 50, 13);
-  u8g2.setDrawColor(2);
-  u8g2.setFont(u8g2_font_profont29_tr);
-  u8g2.drawStr(12, 40, day);
-  u8g2.setFont(u8g2_font_profont12_tr);
-  u8g2.drawStr(10, 14, monthDay);
-  u8g2.setDrawColor(1);
-
-  // Right column: status/summary ticker, humidity, wind
-  u8g2.setFont(u8g2_font_profont15_tr);
-  String ticker;
-  if (!s.wifiConnected) {
-    ticker = s.apActive ? String("WiFi lost - fix at hotspot ") + net::AP_SSID : "WiFi lost - reconnecting...";
-  } else if (!wx.valid) {
-    ticker = String(s.city[0] ? s.city : "Weather") + ": " + (s.weatherError[0] ? s.weatherError : "loading...");
-  } else {
-    ticker = String(s.city) + ", " + wx.summary;
-  }
-  g_scroller.draw(ticker, 12);
-
-  char hum[8] = "--%", wind[10] = "--mph";
-  if (wx.valid) {
     snprintf(hum, sizeof(hum), "%.0f%%", wx.humidity);
     snprintf(wind, sizeof(wind), "%.0fmph", wx.windMph);
   }
-  u8g2.drawXBM(197, 15, 11, 16, icon_humidity);
-  u8g2.drawStr(216, 28, hum);
-  u8g2.drawXBM(195, 32, 15, 16, icon_wind);
-  u8g2.drawStr(216, 45, wind);
+  u8g2.setFont(u8g2_font_profont11_tr);
+  int hx = max(180, degX + 6);
+  arrowGlyph(hx, 3, true);
+  u8g2.drawStr(hx + 7, 8, hi);
+  arrowGlyph(hx, 13, false);
+  u8g2.drawStr(hx + 7, 18, lo);
+  u8g2.drawXBM(206, 1, 5, 7, icon_drop_small);
+  u8g2.drawStr(214, 8, hum);
+  u8g2.drawXBM(205, 12, 7, 5, icon_wind_small);
+  u8g2.drawStr(214, 18, wind);
+
+  // ---- right, bottom: next 12 hours, or a status banner when that can't be trusted
+  String banner;
+  if (!s.wifiConnected) {
+    banner = s.apActive ? String("WIFI LOST - SETUP: ") + net::AP_SSID : "WIFI LOST - RETRYING";
+  } else if (!wx.valid) {
+    banner = s.weatherError[0] ? String(s.weatherError) : "LOADING WEATHER...";
+  } else if (stale) {
+    banner = s.weatherError[0] ? String(s.weatherError) : "WEATHER UPDATE FAILED";
+  }
+
+  if (stale) {
+    dottedHLine(129, 252, 22);
+    char ago[32];
+    snprintf(ago, sizeof(ago), "UPDATED %lu MIN AGO", (unsigned long)ageMin);
+    u8g2.setFont(u8g2_font_4x6_tr);
+    u8g2.drawStr(129, 30, ago);
+  }
+
+  if (banner.length()) {
+    u8g2.drawBox(128, 35, W - 128, 13);
+    u8g2.setDrawColor(0);
+    u8g2.setFont(u8g2_font_profont10_tr);
+    g_bannerMarquee.draw(banner, 131, W - 3, 45);
+    u8g2.setDrawColor(1);
+  } else if (wx.hourCount >= 2) {
+    const int n = wx.hourCount, x0 = 130, colW = 10;
+    int tmin = wx.hourTempF[0], tmax = tmin;
+    for (int i = 1; i < n; i++) {
+      tmin = min<int>(tmin, wx.hourTempF[i]);
+      tmax = max<int>(tmax, wx.hourTempF[i]);
+    }
+    int range = max(tmax - tmin, 4);  // keep a flat day looking flat
+    int prevX = 0, prevY = 0;
+    for (int i = 0; i < n; i++) {
+      int px = x0 + colW * i + 5;
+      int py = 31 - (wx.hourTempF[i] - tmin) * 8 / range;  // temperature trace, y 23..31
+      if (i) u8g2.drawLine(prevX, prevY, px, py);
+      prevX = px;
+      prevY = py;
+      int bh = (wx.hourPop[i] * 7 + 50) / 100;  // rain-chance bar, up to 7 px, y 35..41
+      if (wx.hourPop[i] >= 10 && bh == 0) bh = 1;
+      if (bh) u8g2.drawBox(px - 2, 42 - bh, 4, bh);
+    }
+
+    // Labels with the temperature at each point: "NOW 69 ... 6P 62 ... 11P 55"
+    u8g2.setFont(u8g2_font_5x7_tr);
+    char hr[6], lbl[14];
+    snprintf(lbl, sizeof(lbl), "NOW %d", wx.hourTempF[0]);
+    u8g2.drawStr(x0, 49, lbl);
+    int mid = n / 2;
+    hourLabel(wx.hourStart + mid * 3600, s.utcOffset, hr, sizeof(hr));
+    snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[mid]);
+    u8g2.drawStr(x0 + colW * mid + 5 - u8g2.getStrWidth(lbl) / 2, 49, lbl);
+    hourLabel(wx.hourStart + (n - 1) * 3600, s.utcOffset, hr, sizeof(hr));
+    snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[n - 1]);
+    u8g2.drawStr(W - 1 - u8g2.getStrWidth(lbl), 49, lbl);
+  }
 
   u8g2.sendBuffer();
+}
+
+void screenshot(Print& out) {
+  out.println("PBM_BEGIN");
+  u8g2.writeBufferPBM(out);
+  out.println("PBM_END");
 }
 
 void screensaverStart() {
