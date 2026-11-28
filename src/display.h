@@ -1,0 +1,22 @@
+// Everything drawn on the 256x50 GP1287 VFD.
+#pragma once
+
+#include "status.h"
+
+namespace display {
+
+void begin(uint8_t brightness);
+void setBrightness(uint8_t level);
+
+// Full-screen message, e.g. the reset-reason notice or "Saved, rebooting".
+void drawNotice(const char* title, const char* line1, const char* line2 = nullptr);
+
+void drawBoot(const SysStatus& s);
+void drawPortal(const SysStatus& s, int hotspotClients, const char* savedSsid);
+void drawClock(const SysStatus& s);
+
+// Game of Life screensaver.
+void screensaverStart();
+void screensaverStep();
+
+}  // namespace display

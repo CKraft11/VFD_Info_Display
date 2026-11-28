@@ -1,0 +1,22 @@
+// Blocking HTTP calls to the web services. Only called from the network task.
+#pragma once
+
+#include "config.h"
+#include "status.h"
+
+namespace services {
+
+// DNS lookup of a well-known host: tells "WiFi up but no internet" apart.
+bool checkInternet(char* err, size_t errLen);
+
+// OpenWeatherMap geocoding. zip may include ",CC"; defaults to US.
+bool locationFromZip(const String& zip, const String& apiKey, Location& out, char* err, size_t errLen);
+
+// ip-api.com. Also returns the current UTC offset (DST-aware).
+bool locationFromIp(Location& out, long& utcOffset, char* err, size_t errLen);
+
+// OpenWeatherMap One Call 3.0.
+bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long& utcOffset,
+                  char* err, size_t errLen);
+
+}  // namespace services
