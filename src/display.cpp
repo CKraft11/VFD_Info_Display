@@ -315,18 +315,18 @@ void drawClock(const SysStatus& s) {
   u8g2.clearBuffer();
 
   // ---- left: time, seconds, AM/PM, date
-  u8g2.setFont(u8g2_font_logisoso28_tn);
+  u8g2.setFont(u8g2_font_profont29_tr);
   int hw = u8g2.getStrWidth(hh), cw = u8g2.getStrWidth(":"), mw = u8g2.getStrWidth(mm);
-  int x = TIME_RIGHT - (hw + cw + mw + 2);
-  u8g2.drawStr(x, 30, hh);
-  x += hw + 1;
-  if (colonOn) u8g2.drawStr(x, 30, ":");
-  x += cw + 1;
-  u8g2.drawStr(x, 30, mm);
+  int x = TIME_RIGHT - (hw + cw + mw + 4);
+  u8g2.drawStr(x, 28, hh);
+  x += hw + 2;
+  if (colonOn) u8g2.drawStr(x, 28, ":");
+  x += cw + 2;
+  u8g2.drawStr(x, 28, mm);
 
   u8g2.setFont(u8g2_font_profont12_tr);
-  u8g2.drawStr(TIME_RIGHT + 4, 11, ss);
-  u8g2.drawStr(TIME_RIGHT + 4, 30, t.tm_hour < 12 ? "AM" : "PM");
+  u8g2.drawStr(TIME_RIGHT + 4, 17, ss);
+  u8g2.drawStr(TIME_RIGHT + 4, 28, t.tm_hour < 12 ? "AM" : "PM");
   u8g2.drawStr(4, 46, date);
   wifiGlyph(113, 45, s.wifiConnected);
   dottedVLine(DIVIDER_X, 3, 47);
