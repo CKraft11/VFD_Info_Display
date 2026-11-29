@@ -309,11 +309,14 @@ void waitForInternet() {
   status::setStep(Step::Internet, StepState::Done);
 }
 
+// Apple's servers first; Google and the NTP pool if they don't answer.
+#define NTP_SERVERS "time.apple.com", "time.google.com", "pool.ntp.org"
+
 bool timeIsValid() { return time(nullptr) > MIN_VALID_EPOCH; }
 
 void syncTime() {
   status::setStep(Step::Time, StepState::Active);
-  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");  // UTC; offset applied in UI
+  configTime(0, 0, NTP_SERVERS);  // UTC; offset applied in UI
   while (true) {
     uint32_t start = millis();
     while (millis() - start < NTP_TIMEOUT_MS) {
@@ -323,12 +326,12 @@ void syncTime() {
         Serial.printf("[time] synced, epoch %ld\n", (long)time(nullptr));
         return;
       }
-      status::setMessage("Syncing clock", "Asking pool.ntp.org... %lus", (millis() - start) / 1000);
+      status::setMessage("Syncing clock", "Asking time.apple.com... %lus", (millis() - start) / 1000);
       delay(250);
     }
     status::setStep(Step::Time, StepState::Failed);
     status::setMessage("Clock sync failed", "NTP not answering - retrying");
-    configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");  // restart SNTP
+    configTime(0, 0, NTP_SERVERS);  // restart SNTP
     delay(2000);
     status::setStep(Step::Time, StepState::Active);
   }

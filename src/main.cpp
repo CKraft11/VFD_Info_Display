@@ -76,8 +76,10 @@ uint8_t targetBrightness(const SysStatus& s) {
 
 // Which screen to show now:
 //   - night hours: the night screen only
-//   - otherwise home, with a 10 s interlude each minute cycling through the
-//     forecast screens (plus the morning briefing after night ends, and any alert)
+//   - for 3 h after night ends: the morning briefing, with the interlude cycling
+//     through the clock and the forecast screens
+//   - otherwise the clock, with a 10 s interlude each minute cycling through the
+//     forecast screens (and any alert)
 Scene pickScene(const SysStatus& s) {
   if (g_forcedScene >= 0) {
     if (millis() - g_forcedAt < FORCED_SCENE_MS) return (Scene)g_forcedScene;
@@ -90,18 +92,19 @@ Scene pickScene(const SysStatus& s) {
   if (inWindow(m, g_settings.nightStartMin, g_settings.nightEndMin)) return Scene::Night;
 
   const Weather& wx = s.weather;
+  bool morning = wx.valid &&
+                 inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + MORNING_WINDOW_MIN) % 1440);
+  Scene primary = morning ? Scene::Morning : Scene::Home;
   if (wx.valid && t.tm_sec >= INTERLUDE_START_SEC && t.tm_sec < INTERLUDE_START_SEC + INTERLUDE_LEN_SEC) {
     Scene list[4];
     int n = 0;
     if (wx.alertCount) list[n++] = Scene::Alert;
-    if (inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + MORNING_WINDOW_MIN) % 1440)) {
-      list[n++] = Scene::Morning;
-    }
+    if (morning) list[n++] = Scene::Home;
     if (wx.hourCount >= 2) list[n++] = Scene::Hourly;
     if (wx.dayCount >= 2) list[n++] = Scene::Week;
     if (n) return list[(local / 60) % n];
   }
-  return Scene::Home;
+  return primary;
 }
 
 // Run the screensaver for 20 s at every 10-minute mark.
@@ -248,7 +251,7 @@ void loop() {
         display::drawNight(s);
         break;
       }
-      if (scene == Scene::Home && screensaverTick(s)) break;
+      if ((scene == Scene::Home || scene == Scene::Morning) && screensaverTick(s)) break;
       switch (scene) {
         case Scene::Hourly: display::drawHourly(s); break;
         case Scene::Week: display::drawWeek(s); break;

@@ -630,22 +630,22 @@ void drawClock(const SysStatus& s, int face) {
       if (i) u8g2.drawLine(prevX, prevY, px, py);
       prevX = px;
       prevY = py;
-      int bh = (wx.hourPop[i] * 7 + 50) / 100;  // rain-chance bar, up to 7 px, y 35..41
+      int bh = (wx.hourPop[i] * 6 + 50) / 100;  // rain-chance bar, up to 6 px, y 34..39
       if (wx.hourPop[i] >= 10 && bh == 0) bh = 1;
-      if (bh) u8g2.drawBox(px - 2, 42 - bh, 4, bh);
+      if (bh) u8g2.drawBox(px - 2, 40 - bh, 4, bh);
     }
 
     // Labels with the temperature at each point: "NOW 69 ... 6P 62 ... 11P 56"
     char hr[6], lbl[14];
     snprintf(lbl, sizeof(lbl), "NOW %d", wx.hourTempF[0]);
-    drawText(vfd_s, x0, 49, lbl);
+    drawText(vfd_s, x0, 46, lbl);
     int mid = n / 2;
     hourLabel(wx.hourStart + mid * 3600, s.utcOffset, hr, sizeof(hr));
     snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[mid]);
-    drawTextCenter(vfd_s, x0 + colW * mid + 5, 49, lbl);
+    drawTextCenter(vfd_s, x0 + colW * mid + 5, 46, lbl);
     hourLabel(wx.hourStart + (n - 1) * 3600, s.utcOffset, hr, sizeof(hr));
     snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[n - 1]);
-    drawTextRight(vfd_s, W - 2, 49, lbl);
+    drawTextRight(vfd_s, W - 2, 46, lbl);
   }
 
   u8g2.sendBuffer();
@@ -773,9 +773,22 @@ void drawMorning(const SysStatus& s) {
   }
   dottedVLine(71, 2, 47);
 
-  // Right: greeting, temperature trend, rain, daylight.
-  const int rx = 75;
-  drawText(vfd_s, rx, 7, now.t.tm_hour < 12 ? "GOOD MORNING" : "TODAY");
+  // Right: greeting and sunset on one small row, then temperature trend and rain
+  // in the large font. Rows: small caps 2..6, line 1 caps 11..24 (descenders to 27),
+  // line 2 caps 30..43 (descenders to 46).
+  const int rx = 75, line1 = 24, line2 = 43;
+  const char* greet = now.t.tm_hour < 12 ? "GOOD MORNING" : "TODAY";
+  drawText(vfd_s, rx, 6, greet);
+  if (wx.sunrise && wx.sunset) {
+    char set[8], sun[40];
+    shortTime(wx.sunset, s.utcOffset, set, sizeof(set));
+    long mins = (wx.sunset - wx.sunrise) / 60;
+    int room = W - 2 - (rx + textWidth(vfd_s, greet) + 10);
+    snprintf(sun, sizeof(sun), "SUNSET %s  %ldH %ldM DAYLIGHT", set, mins / 60, mins % 60);
+    if (textWidth(vfd_s, sun) > room) snprintf(sun, sizeof(sun), "SET %s  %ldH %ldM DAY", set, mins / 60, mins % 60);
+    if (textWidth(vfd_s, sun) > room) snprintf(sun, sizeof(sun), "SUNSET %s", set);
+    drawTextRight(vfd_s, W - 2, 6, sun);
+  }
   char line[48];
   if (wx.hourCount >= 2) {
     // Warmest and coolest of the next hours; whichever moves more than a degree tells the story.
@@ -798,22 +811,14 @@ void drawMorning(const SysStatus& s) {
   } else {
     snprintf(line, sizeof(line), "%.0f" VFD_DEG " now", wx.tempF);
   }
-  drawIcon9(wx.hourCount ? wx.hourIcon[0] : WX_NONE, rx, 12);
-  drawText(vfd_l, rx + 13, 22, line);
+  drawIcon9(wx.hourCount ? wx.hourIcon[0] : WX_NONE, rx, line1 - 11);
+  drawText(vfd_l, rx + 13, line1, line);
 
   char rain[32];
   rainSummary(wx, s.utcOffset, rain, sizeof(rain), true);
   bool wet = strncmp(rain, "No rain", 7) != 0;
-  drawIcon9(wet ? WX_RAIN : WX_CLEAR, rx, 27);
-  drawText(vfd_l, rx + 13, 37, rain);
-
-  if (wx.sunrise && wx.sunset) {
-    char set[8];
-    shortTime(wx.sunset, s.utcOffset, set, sizeof(set));
-    long mins = (wx.sunset - wx.sunrise) / 60;
-    snprintf(line, sizeof(line), "SUNSET %s  %ldH %ldM OF DAYLIGHT", set, mins / 60, mins % 60);
-    drawText(vfd_s, rx, 48, line);
-  }
+  drawIcon9(wet ? WX_RAIN : WX_CLEAR, rx, line2 - 11);
+  drawText(vfd_l, rx + 13, line2, rain);
   u8g2.sendBuffer();
 }
 
