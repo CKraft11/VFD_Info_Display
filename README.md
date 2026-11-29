@@ -17,7 +17,7 @@ There are no buttons. The clock picks the screen from the time of day:
 | When | Main screen | Every minute, from :30 to :40 |
 |---|---|---|
 | Daytime and evening | **Home** | One forecast screen, taking turns: hourly, week, any weather alert, any recent earthquake |
-| For 3 hours after night ends | **Morning briefing** | The same rotation, plus the home screen |
+| After night ends (3 hours by default) | **Morning briefing** | The same rotation, plus the home screen |
 | Night (10 PM to 6 AM by default) | **Night** (dim, nothing else) | None |
 
 A Game of Life screensaver runs for 20 seconds every ten minutes during the day. It starts from the pixels on screen, so the clock digits themselves come alive.
@@ -57,7 +57,7 @@ Shown while a weather service alert is active (from OpenWeatherMap). It gives th
 
 ![Earthquake screen, live](docs/media/quake_live.gif)
 
-This screen covers quakes of M2.5 and up within 100 km over the last 48 hours, from the USGS catalogue. For each one it shows:
+This screen covers quakes from the last 48 hours, from the USGS catalogue, that were close enough to feel. The range grows with magnitude: about 15 km for M2.5, 25 km for M3, 70 km for M4 and 200 km for M5. For each one it shows:
 - magnitude, place, and local time;
 - distance and direction from you;
 - depth;
@@ -150,17 +150,22 @@ No passwords or keys are compiled into the firmware. On first boot, or whenever 
 2. The settings page should open on its own. If it doesn't, go to **http://192.168.4.1**.
 3. Fill it in and press **Save and restart**.
 
-Once the clock is on your network, the same page is at `http://<clock-ip>/`. The address is shown at the end of the boot sequence.
+Once the clock is on your network, the same page is at `http://<clock-ip>/`. The address is shown at the end of the boot sequence. The bottom of the page shows the clock's status: WiFi signal, last update, restarts and free memory.
+
+<img src="docs/media/settings.png" alt="Settings page" width="360">
+
+Saved passwords and the API key are never sent back to the page. Leave those fields blank to keep what's saved.
 
 | Setting | What it does |
 |---|---|
 | Network name / Password | Your WiFi. It must be **2.4 GHz**, because the ESP32-C3 has no 5 GHz radio. Leave the password blank to keep the saved one, or tick "open network". Nearby networks are suggested as you type |
-| OpenWeatherMap API key | From step 1 |
+| OpenWeatherMap API key | From step 1. Once saved, only its last 4 characters are shown |
 | ZIP code | Optional. US ZIP, or `ZIP,CC` elsewhere (for example `SW1A,GB`). Blank means locate by IP address |
 | Brightness: Day / Night | 0–255. The switch happens at sunrise and sunset |
 | Sunrise / Sunset offset | Minutes to shift those switch times, for example to dim 30 minutes before sunset |
 | Clock style | Geometric digits (default) or flip cards |
-| Night screen from / until | When the dim night screen takes over. The morning briefing runs for 3 hours after the "until" time |
+| Night screen from / until | When the dim night screen takes over |
+| Morning briefing | How long the morning briefing stays the main screen once night ends: off, 30 minutes, or 1 to 6 hours |
 
 ---
 
@@ -180,7 +185,7 @@ Once the clock is on your network, the same page is at `http://<clock-ip>/`. The
 
 - **Fonts** are plain-text pixel grids in `fonts/*.txt`; `#` is a lit pixel. Edit a glyph, then run `python tools/fonts/build_fonts.py` to regenerate `src/vfd_fonts.{h,cpp}`.
 - **Weather icons** are ASCII grids in `tools/icons/draw_icons.py`. Run it to regenerate `src/icons_small.h`.
-- **Earthquake range** is set by `QUAKE_RADIUS_KM`, `QUAKE_MIN_MAG` and `QUAKE_LOOKBACK_HOURS` in `src/net.cpp`.
+- **Earthquake range:** `QUAKE_MIN_MAG` and `QUAKE_LOOKBACK_HOURS` are in `src/net.cpp`, and the felt-distance curve is `feltRadiusKm()` in `src/services.cpp`.
 - **Timing:**
   - the rotation timing (`INTERLUDE_START_SEC`, `INTERLUDE_LEN_SEC`) and the morning window are in `src/main.cpp`;
   - the transition effects are in `src/transitions.cpp`.

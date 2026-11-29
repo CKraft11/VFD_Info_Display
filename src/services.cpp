@@ -7,6 +7,7 @@
 #include <math.h>
 
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -267,19 +268,16 @@ bool fetchAirQuality(const Location& loc, const String& apiKey, int& aqi, float&
   return true;
 }
 
-bool fetchQuakes(const Location& loc, float radiusKm, float minMag, int lookbackHours, Quakes& out,
-                 char* err, size_t errLen) {
-  time_t since = time(nullptr) - lookbackHours * 3600L;
-  struct tm t;
-  gmtime_r(&since, &t);
-  char start[24];
-  strftime(start, sizeof(start), "%Y-%m-%dT%H:%M:%S", &t);
+float feltRadiusKm(float mag) { return powf(10, 0.45f * mag + 0.055f); }
+
+// One USGS query; appends quakes to list (up to cap) with distance and bearing from loc.
+bool queryQuakes(const Location& loc, float radiusKm, float minMag, const char* start, int limit, Quake* list,
+                 int& n, int cap, char* err, size_t errLen) {
   char url[300];
   snprintf(url, sizeof(url),
            "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&latitude=%.3f&longitude=%.3f"
            "&maxradiuskm=%.0f&minmagnitude=%.1f&starttime=%s&orderby=time&limit=%d",
-           loc.lat, loc.lon, radiusKm, minMag, start, Quakes::MAX);
-
+           loc.lat, loc.lon, radiusKm, minMag, start, limit);
   JsonDocument filter;
   JsonObject p = filter["features"][0]["properties"].to<JsonObject>();
   for (const char* k : {"mag", "place", "time", "felt"}) p[k] = true;
@@ -287,13 +285,11 @@ bool fetchQuakes(const Location& loc, float radiusKm, float minMag, int lookback
   JsonDocument doc;
   if (!getJson(url, doc, &filter, err, errLen)) return false;
 
-  Quakes q;
-  q.valid = true;
   const float R = 6371, rad = (float)M_PI / 180;
   float lat1 = loc.lat * rad;
   for (JsonObject f : doc["features"].as<JsonArray>()) {
-    if (q.count >= Quakes::MAX) break;
-    Quake& e = q.q[q.count++];
+    if (n >= cap) break;
+    Quake& e = list[n++];
     JsonObject pr = f["properties"];
     e.mag = pr["mag"] | 0.0f;
     strlcpy(e.place, pr["place"] | "", sizeof(e.place));
@@ -307,6 +303,37 @@ bool fetchQuakes(const Location& loc, float radiusKm, float minMag, int lookback
     e.distKm = 2 * R * asinf(sqrtf(a));
     float b = atan2f(sinf(dLon) * cosf(lat2), cosf(lat1) * sinf(lat2) - sinf(lat1) * cosf(lat2) * cosf(dLon));
     e.bearingDeg = ((int)lroundf(b / rad) + 360) % 360;
+  }
+  return true;
+}
+
+bool fetchQuakes(const Location& loc, float searchKm, float minMag, int lookbackHours, Quakes& out,
+                 char* err, size_t errLen) {
+  time_t since = time(nullptr) - lookbackHours * 3600L;
+  struct tm t;
+  gmtime_r(&since, &t);
+  char start[24];
+  strftime(start, sizeof(start), "%Y-%m-%dT%H:%M:%S", &t);
+
+  // Two small queries instead of one large one: small quakes close by, and the rarer
+  // bigger ones that can be felt from farther away. M3.5's felt range is ~42 km, so the
+  // first query covers everything below that.
+  const float BIG = 3.5f;
+  const int CAP = 16;
+  Quake found[CAP];
+  int n = 0;
+  if (!queryQuakes(loc, feltRadiusKm(BIG), minMag, start, 8, found, n, CAP, err, errLen)) return false;
+  if (!queryQuakes(loc, searchKm, BIG, start, 8, found, n, CAP, err, errLen)) return false;
+
+  // Newest first, drop the second copy of quakes both queries returned, and keep only
+  // those close enough to feel.
+  for (int i = 1; i < n; i++)
+    for (int j = i; j > 0 && found[j].time > found[j - 1].time; j--) std::swap(found[j], found[j - 1]);
+  Quakes q;
+  q.valid = true;
+  for (int i = 0; i < n && q.count < Quakes::MAX; i++) {
+    if (i && found[i].time == found[i - 1].time && found[i].mag == found[i - 1].mag) continue;
+    if (found[i].distKm <= feltRadiusKm(found[i].mag)) q.q[q.count++] = found[i];
   }
   out = q;
   return true;

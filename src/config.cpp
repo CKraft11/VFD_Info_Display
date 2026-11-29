@@ -25,6 +25,7 @@ void load(Settings& out) {
   out.clockFace = constrain(p.getInt("face", 0), 0, 1);
   out.nightStartMin = constrain(p.getInt("nightStart", 22 * 60), 0, 1439);
   out.nightEndMin = constrain(p.getInt("nightEnd", 6 * 60), 0, 1439);
+  out.morningLenMin = constrain(p.getInt("morningLen", 180), 0, 720);
   p.end();
 }
 
@@ -42,6 +43,7 @@ void save(const Settings& s) {
   p.putInt("face", constrain(s.clockFace, 0, 1));
   p.putInt("nightStart", constrain(s.nightStartMin, 0, 1439));
   p.putInt("nightEnd", constrain(s.nightEndMin, 0, 1439));
+  p.putInt("morningLen", constrain(s.morningLenMin, 0, 720));
   p.end();
 }
 

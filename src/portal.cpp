@@ -95,8 +95,14 @@ void handleRoot() {
   if (g_current.ssid.length() && g_current.pass.isEmpty()) h += " checked";
   h += ">Open network (no password)</label>";
 
-  h += "<h2>Weather</h2><label>OpenWeatherMap API key (One Call 3.0)</label><input name='apiKey' value=\"" +
-       esc(g_current.apiKey) + "\">";
+  // The saved key never goes into the page: only its last 4 characters, as a hint.
+  String keyHint = "paste your key";
+  if (g_current.apiKey.length() > 4) {
+    keyHint = "saved, ends in " + esc(g_current.apiKey.substring(g_current.apiKey.length() - 4)) +
+              " (blank keeps it)";
+  }
+  h += "<h2>Weather</h2><label>OpenWeatherMap API key (One Call 3.0)</label><input name='apiKey' "
+       "autocomplete='off' placeholder='" + keyHint + "'>";
   h += "<label>ZIP code</label><input name='zip' placeholder='blank = locate by IP' value=\"" + esc(g_current.zip) +
        "\"><small>US ZIP, or ZIP,CC for other countries (e.g. SW1A,GB).</small>";
 
@@ -117,8 +123,19 @@ void handleRoot() {
   h += "<label>Night screen from</label><input name='nightStart' type='time' value='" +
        hhmm(g_current.nightStartMin) + "'>";
   h += "<label>Night screen until</label><input name='nightEnd' type='time' value='" + hhmm(g_current.nightEndMin) +
-       "'><small>Between these times only a dim clock shows. The morning briefing rotates in for 3 hours "
-       "after.</small>";
+       "'><small>Between these times only a dim clock shows.</small>";
+  h += "<label>Morning briefing</label><select name='morningLen' style='width:100%;padding:8px;font-size:1em;"
+       "background:#222;color:#eee;border:1px solid #444;border-radius:4px'>";
+  {
+    const int lens[] = {0, 30, 60, 90, 120, 180, 240, 360};
+    const char* names[] = {"Off", "30 minutes", "1 hour", "1.5 hours", "2 hours", "3 hours", "4 hours",
+                           "6 hours"};
+    for (int i = 0; i < 8; i++) {
+      h += String("<option value='") + lens[i] + "'" + (g_current.morningLenMin == lens[i] ? " selected" : "") +
+           ">" + names[i] + "</option>";
+    }
+  }
+  h += "</select><small>How long the morning briefing is the main screen once night ends.</small>";
   h += "<button type='submit'>Save and restart</button></form>";
 
   h += "<h2>Status</h2><table>";
@@ -147,8 +164,9 @@ void handleSave() {
   } else if (pass.length()) {
     n.pass = pass;
   }  // blank = keep the saved password, even if the network name changed
-  n.apiKey = server.arg("apiKey");
-  n.apiKey.trim();
+  String key = server.arg("apiKey");
+  key.trim();
+  if (key.length()) n.apiKey = key;  // blank = keep the saved key
   n.zip = server.arg("zip");
   n.zip.trim();
   n.dayBrightness = config::clampBrightness(server.arg("day").toInt());
@@ -158,6 +176,7 @@ void handleSave() {
   if (server.hasArg("face")) n.clockFace = constrain(server.arg("face").toInt(), 0, 1);
   n.nightStartMin = parseHhmm(server.arg("nightStart"), n.nightStartMin);
   n.nightEndMin = parseHhmm(server.arg("nightEnd"), n.nightEndMin);
+  if (server.hasArg("morningLen")) n.morningLenMin = constrain(server.arg("morningLen").toInt(), 0, 720);
 
   if (n.ssid.isEmpty()) {
     server.send(400, "text/plain", "Network name is required");

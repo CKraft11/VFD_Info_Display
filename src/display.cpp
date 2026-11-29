@@ -585,10 +585,15 @@ void drawClock(const SysStatus& s, int face) {
       struct tm st;
       gmtime_r(&lt, &st);
       int sh = st.tm_hour % 12;
+      // "SET 4:45PM", or "SET 4:45P" if the full form would run into the date.
       char sun[16];
-      snprintf(sun, sizeof(sun), "%s %d:%02d%c", setNext ? "SET" : "RISE", sh ? sh : 12, st.tm_min,
-               st.tm_hour < 12 ? 'A' : 'P');
-      int sunX = 120 - textWidth(vfd_s, sun);
+      int dateEnd = 4 + textWidth(vfd_s, date), sunX = 0;
+      for (int full = 1; full >= 0; full--) {
+        snprintf(sun, sizeof(sun), "%s %d:%02d%c%s", setNext ? "SET" : "RISE", sh ? sh : 12, st.tm_min,
+                 st.tm_hour < 12 ? 'A' : 'P', full ? "M" : "");
+        sunX = 120 - textWidth(vfd_s, sun);
+        if (sunX - 11 >= dateEnd + 5) break;  // the horizon icon sits 11 px left of the text
+      }
       drawText(vfd_s, sunX, 46, sun);
       u8g2.drawXBM(sunX - 11, 41, 9, 5, icon_sun_horizon);
     }
@@ -681,17 +686,24 @@ void drawClock(const SysStatus& s, int face) {
       if (bh) u8g2.drawBox(px - 2, 40 - bh, 4, bh);
     }
 
-    // Labels with the temperature at each point: "NOW 69 ... 6P 62 ... 11P 56"
-    char hr[6], lbl[14];
-    snprintf(lbl, sizeof(lbl), "NOW %d", wx.hourTempF[0]);
-    drawText(vfd_s, x0, 46, lbl);
-    int mid = n / 2;
-    hourLabel(wx.hourStart + mid * 3600, s.utcOffset, hr, sizeof(hr));
-    snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[mid]);
-    drawTextCenter(vfd_s, x0 + colW * mid + 5, 46, lbl);
-    hourLabel(wx.hourStart + (n - 1) * 3600, s.utcOffset, hr, sizeof(hr));
-    snprintf(lbl, sizeof(lbl), "%s %d", hr, wx.hourTempF[n - 1]);
-    drawTextRight(vfd_s, W - 2, 46, lbl);
+    // Labels with the temperature at each point: "NOW 69 ... 6PM 62 ... 11PM 56".
+    // Falls back to "6P" / "11P" if the full labels would crowd each other.
+    char first[14], midHr[6], lastHr[6], midLbl[16], lastLbl[16];
+    snprintf(first, sizeof(first), "NOW %d", wx.hourTempF[0]);
+    int mid = n / 2, midX = x0 + colW * mid + 5;
+    hourLabel(wx.hourStart + mid * 3600, s.utcOffset, midHr, sizeof(midHr));
+    hourLabel(wx.hourStart + (n - 1) * 3600, s.utcOffset, lastHr, sizeof(lastHr));
+    for (int full = 1; full >= 0; full--) {
+      snprintf(midLbl, sizeof(midLbl), "%s%s %d", midHr, full ? "M" : "", wx.hourTempF[mid]);
+      snprintf(lastLbl, sizeof(lastLbl), "%s%s %d", lastHr, full ? "M" : "", wx.hourTempF[n - 1]);
+      int midW = textWidth(vfd_s, midLbl);
+      int gapLeft = (midX - midW / 2) - (x0 + textWidth(vfd_s, first));
+      int gapRight = (W - 2 - textWidth(vfd_s, lastLbl)) - (midX - midW / 2 + midW);
+      if (gapLeft >= 6 && gapRight >= 6) break;
+    }
+    drawText(vfd_s, x0, 46, first);
+    drawTextCenter(vfd_s, midX, 46, midLbl);
+    drawTextRight(vfd_s, W - 2, 46, lastLbl);
   }
 
   present();

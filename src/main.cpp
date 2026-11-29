@@ -27,7 +27,6 @@ constexpr uint32_t LIFE_STEP_MS = 120;
 constexpr int SCREENSAVER_EVERY_MIN = 10;
 constexpr int INTERLUDE_START_SEC = 30;  // each minute, a forecast screen replaces home...
 constexpr int INTERLUDE_LEN_SEC = 10;    // ...for this long
-constexpr int MORNING_WINDOW_MIN = 180;  // morning briefing rotates in for 3 h after night ends
 constexpr uint32_t FORCED_SCENE_MS = 60000;
 constexpr uint8_t MIN_BOOT_BRIGHTNESS = 20;
 
@@ -98,7 +97,7 @@ uint8_t targetBrightness(const SysStatus& s) {
 
 // Which screen to show now:
 //   - night hours: the night screen only
-//   - for 3 h after night ends: the morning briefing, with the interlude cycling
+//   - after night ends (Settings::morningLenMin, 3 h by default): the morning briefing, with the interlude cycling
 //     through the clock and the forecast screens
 //   - otherwise the clock, with a 10 s interlude each minute cycling through the
 //     forecast screens (and any alert)
@@ -115,7 +114,7 @@ Scene pickScene(const SysStatus& s) {
 
   const Weather& wx = s.weather;
   bool morning = wx.valid &&
-                 inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + MORNING_WINDOW_MIN) % 1440);
+                 inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + g_settings.morningLenMin) % 1440);
   Scene primary = morning ? Scene::Morning : Scene::Home;
   if (wx.valid && t.tm_sec >= INTERLUDE_START_SEC && t.tm_sec < INTERLUDE_START_SEC + INTERLUDE_LEN_SEC) {
     Scene list[5];

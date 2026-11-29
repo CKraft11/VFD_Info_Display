@@ -14,7 +14,8 @@ struct Settings {
   int sunsetOffsetMin = 0;   // +delay / -advance the switch to night brightness
   int clockFace = 0;         // ClockFace: 0 geometric digits, 1 flip cards
   int nightStartMin = 22 * 60;  // night screen from (minute of day)...
-  int nightEndMin = 6 * 60;     // ...until; morning briefing for 3 h after
+  int nightEndMin = 6 * 60;     // ...until
+  int morningLenMin = 180;      // morning briefing is the main screen this long after; 0 = off
 };
 
 // Cached location, resolved once from ZIP or IP and reused across boots.
