@@ -14,8 +14,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SS = 8  # samples per pixel per axis
 
 
-def digit_paths(w, h, s):
-    """Centre-line paths for each glyph, in pixel units. s = stroke width."""
+def digit_paths(w, h, s, one_x=0.6):
+    """Centre-line paths for each glyph, in pixel units. s = stroke width.
+    one_x: where the "1" sits, as a fraction of the width."""
     o = s / 2
     L, R = o, w - o          # left/right stroke centres
     T, B = o, h - o          # top/bottom stroke centres
@@ -23,7 +24,7 @@ def digit_paths(w, h, s):
     X0, X1, Y1 = 0, w, h     # outer edges (for butt-ended strokes)
     return {
         "0": [[(L, M), (L, T), (R, T), (R, B), (L, B), (L, M)]],
-        "1": [[(w * 0.6, 0), (w * 0.6, Y1)]],
+        "1": [[(w * one_x, 0), (w * one_x, Y1)]],
         "2": [[(X0, T), (R, T), (R, M), (L, M), (L, B), (X1, B)]],
         "3": [[(X0, T), (R, T), (R, B), (X0, B)], [(w * 0.3, M), (R, M)]],
         "4": [[(L, 0), (L, M), (X1, M)], [(R, 0), (R, Y1)]],
@@ -103,8 +104,8 @@ def colon(w, h, dot, gap_above_mid):
     return {(x0 + i, t + j) for t in tops for i in range(dot) for j in range(dot)}
 
 
-def write(name, comment, w, h, s, r, gap, colon_dot, colon_gap, colon_w, space):
-    paths = digit_paths(w, h, s)
+def write(name, comment, w, h, s, r, gap, colon_dot, colon_gap, colon_w, space, one_x=0.6):
+    paths = digit_paths(w, h, s, one_x)
     glyphs = {ch: rasterize(p, w, h, s, r) for ch, p in paths.items()}
     glyphs[":"] = colon(colon_w, h, colon_dot, colon_gap)
     lines = [f"# {name}: {comment}",
@@ -142,5 +143,9 @@ if __name__ == "__main__":
                colon_dot=4, colon_gap=3, colon_w=4, space=8)
     m = write("vfd_m", "small digits in the same style, 9x16, 2 px strokes", 9, 16, 2, 2.5, gap=2,
               colon_dot=2, colon_gap=2, colon_w=2, space=4)
+    # Flip-clock face: digits are drawn dark inside lit cards, so no spacing of their own.
+    flip = write("vfd_flip", "flip-card digits (lit, inside an outlined card), 12x25, 3 px strokes", 12, 25, 3, 4,
+                 gap=0, colon_dot=3, colon_gap=3, colon_w=3, space=12, one_x=6.5 / 12)
     preview("vfd_xl", xl, 18, 34, "0123456789:")
     preview("vfd_m", m, 9, 16, "0123456789:")
+    preview("vfd_flip", flip, 12, 25, "0123456789")

@@ -22,6 +22,9 @@ void load(Settings& out) {
   out.nightBrightness = clampBrightness(p.getInt("nightBright", 26));
   out.sunriseOffsetMin = clampOffsetMinutes(p.getInt("sunriseOffset", 0));
   out.sunsetOffsetMin = clampOffsetMinutes(p.getInt("sunsetOffset", 0));
+  out.clockFace = constrain(p.getInt("face", 0), 0, 1);
+  out.nightStartMin = constrain(p.getInt("nightStart", 22 * 60), 0, 1439);
+  out.nightEndMin = constrain(p.getInt("nightEnd", 6 * 60), 0, 1439);
   p.end();
 }
 
@@ -36,6 +39,9 @@ void save(const Settings& s) {
   p.putInt("nightBright", clampBrightness(s.nightBrightness));
   p.putInt("sunriseOffset", clampOffsetMinutes(s.sunriseOffsetMin));
   p.putInt("sunsetOffset", clampOffsetMinutes(s.sunsetOffsetMin));
+  p.putInt("face", constrain(s.clockFace, 0, 1));
+  p.putInt("nightStart", constrain(s.nightStartMin, 0, 1439));
+  p.putInt("nightEnd", constrain(s.nightEndMin, 0, 1439));
   p.end();
 }
 

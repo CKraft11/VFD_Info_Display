@@ -19,6 +19,7 @@ struct VfdFont {
 
 #define VFD_DEG "\x7f"
 
+extern const VfdFont vfd_flip;  // vfd_flip: flip-card digits (lit, inside an outlined card), 12x25, 3 px strokes
 extern const VfdFont vfd_l;  // vfd_l: VT323 Regular by Peter Hull (SIL OFL 1.1, see OFL-VT323.txt), 25 ppem: 14 px capitals
 extern const VfdFont vfd_m;  // vfd_m: small digits in the same style, 9x16, 2 px strokes
 extern const VfdFont vfd_s;  // vfd_s: Silkscreen by Jason Kottke (SIL OFL 1.1, see OFL-Silkscreen.txt), 8 ppem: 5 px capitals

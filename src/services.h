@@ -19,4 +19,7 @@ bool locationFromIp(Location& out, long& utcOffset, char* err, size_t errLen);
 bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long& utcOffset,
                   char* err, size_t errLen);
 
+// OpenWeatherMap Air Pollution API. aqi is on the US EPA 0-500 scale, from PM2.5.
+bool fetchAirQuality(const Location& loc, const String& apiKey, int& aqi, float& pm25, char* err, size_t errLen);
+
 }  // namespace services

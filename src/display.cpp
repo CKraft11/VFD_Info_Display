@@ -5,6 +5,7 @@
 #include <sys/time.h>
 
 #include "icons.h"
+#include "icons_small.h"
 #include "vfd_fonts.h"
 #include "net.h"
 
@@ -197,6 +198,48 @@ struct Marquee {
 
 Marquee g_bannerMarquee;
 
+// ---- flip-clock face: dark digits on lit cards with a hinge line across the middle
+
+constexpr int FLIP_W = 20, FLIP_H = 35;            // hour/minute cards
+constexpr int FLIP_X[4] = {2, 24, 54, 76};         // H H : M M
+
+void flipCard(int x, int y, int w, int h, int r, const VfdFont& f, char digit, int glyphW) {
+  // Outlined card with a lit digit, so it keeps the VFD's glow-on-black look.
+  u8g2.drawRFrame(x, y, w, h, r);
+  if (digit != ' ') {
+    char str[2] = {digit, 0};
+    int baseline = y + (h - f.ascent) / 2 + f.ascent;
+    drawText(f, x + (w - glyphW) / 2, baseline, str);
+  }
+  // Hinge: a dark gap through the digit, with the frame broken and tabbed at both sides.
+  int mid = y + h / 2;
+  u8g2.setDrawColor(0);
+  u8g2.drawHLine(x, mid, w);
+  u8g2.setDrawColor(1);
+  u8g2.drawPixel(x + 1, mid - 1);
+  u8g2.drawPixel(x + 1, mid + 1);
+  u8g2.drawPixel(x + w - 2, mid - 1);
+  u8g2.drawPixel(x + w - 2, mid + 1);
+  // The next flaps peeking out underneath.
+  u8g2.drawHLine(x + r, y + h, w - 2 * r);
+}
+
+void drawFlipTime(const struct tm& t, bool colonOn) {
+  int h12 = t.tm_hour % 12;
+  if (!h12) h12 = 12;
+  char d[5] = {h12 >= 10 ? (char)('0' + h12 / 10) : ' ', (char)('0' + h12 % 10),
+               (char)('0' + t.tm_min / 10), (char)('0' + t.tm_min % 10), 0};
+  for (int i = 0; i < 4; i++) flipCard(FLIP_X[i], 0, FLIP_W, FLIP_H, 3, vfd_flip, d[i], 12);
+  if (colonOn) {
+    u8g2.drawBox(47, 11, 3, 3);
+    u8g2.drawBox(47, 22, 3, 3);
+  }
+  char ss[3] = {(char)('0' + t.tm_sec / 10), (char)('0' + t.tm_sec % 10), 0};
+  drawText(vfd_m, 101, 17, ss);
+  drawText(vfd_s, 101, 35, t.tm_hour < 12 ? "AM" : "PM");
+}
+
+
 void dottedVLine(int x, int y0, int y1) {
   for (int y = y0; y <= y1; y += 2) u8g2.drawPixel(x, y);
 }
@@ -250,6 +293,121 @@ void lifeDraw() {
       if (life[r][c]) u8g2.drawBox(c * CELL, r * CELL, CELL, CELL);
   u8g2.sendBuffer();
 }
+
+
+// ---------------------------------------------------------------- forecast screens: helpers
+
+constexpr int COL_DIV = 52;  // divider after the mini clock on the hourly/week screens
+
+const unsigned char* icon9(uint8_t code) {
+  bool night = code & WX_NIGHT;
+  switch (code & ~WX_NIGHT) {
+    case WX_CLEAR: return night ? icon9_clear_n : icon9_clear;
+    case WX_PARTLY: return night ? icon9_partly_n : icon9_partly;
+    case WX_CLOUD: return icon9_cloud;
+    case WX_RAIN: return icon9_rain;
+    case WX_STORM: return icon9_storm;
+    case WX_SNOW: return icon9_snow;
+    case WX_FOG: return icon9_fog;
+    default: return nullptr;
+  }
+}
+
+void drawIcon9(uint8_t code, int x, int y) {
+  const unsigned char* bits = icon9(code);
+  if (bits) u8g2.drawXBM(x, y, 9, 9, bits);
+}
+
+struct Now {
+  struct tm t;
+  time_t utc;
+  bool colonOn;
+};
+
+Now localNow(const SysStatus& s) {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  Now n;
+  n.utc = tv.tv_sec;
+  n.colonOn = tv.tv_usec < 500000;
+  time_t local = n.utc + s.utcOffset;
+  gmtime_r(&local, &n.t);
+  return n;
+}
+
+// "4:45P"
+void shortTime(time_t utc, long offset, char* out, size_t len) {
+  time_t local = utc + offset;
+  struct tm t;
+  gmtime_r(&local, &t);
+  int h = t.tm_hour % 12;
+  snprintf(out, len, "%d:%02d%c", h ? h : 12, t.tm_min, t.tm_hour < 12 ? 'A' : 'P');
+}
+
+// Small "h:mm" in the 9x16 digits. Returns the x after it.
+int drawSmallClock(const struct tm& t, bool colonOn, int x, int baseline) {
+  char hh[3], mm[3];
+  int h = t.tm_hour % 12;
+  snprintf(hh, sizeof(hh), "%d", h ? h : 12);
+  snprintf(mm, sizeof(mm), "%02d", t.tm_min);
+  x = drawText(vfd_m, x, baseline, hh);
+  if (colonOn) drawText(vfd_m, x, baseline, ":");
+  x += glyphFor(vfd_m, ':')->adv;
+  return drawText(vfd_m, x, baseline, mm);
+}
+
+// Left column of the hourly and week screens: time and two short lines.
+void miniClockColumn(const Now& now, const char* line1, const char* line2) {
+  drawSmallClock(now.t, now.colonOn, 3, 17);
+  drawText(vfd_s, 3, 30, line1);
+  drawText(vfd_s, 3, 40, line2);
+  dottedVLine(COL_DIV, 2, 47);
+}
+
+// Summarise rain in the next hours: "RAIN 3-6P", "RAIN 30%" or "DRY 12H".
+void rainSummary(const Weather& wx, long offset, char* out, size_t len, bool words = false) {
+  int n = wx.hourCount, start = -1, end = -1, peak = 0;
+  for (int i = 0; i < n; i++) {
+    peak = max<int>(peak, wx.hourPop[i]);
+    if (wx.hourPop[i] >= 50) {
+      if (start < 0) start = i;
+      end = i;
+    } else if (start >= 0) {
+      break;
+    }
+  }
+  if (start >= 0) {
+    char a[6], b[6];
+    hourLabel(wx.hourStart + start * 3600, offset, a, sizeof(a));
+    hourLabel(wx.hourStart + (end + 1) * 3600, offset, b, sizeof(b));
+    int p = 0;
+    for (int i = start; i <= end; i++) p = max<int>(p, wx.hourPop[i]);
+    if (words) {
+      snprintf(out, len, "Rain %sM-%sM (%d%%)", a, b, p);
+    } else {
+      snprintf(out, len, "RAIN %s-%s", a, b);
+    }
+  } else if (peak >= 20) {
+    snprintf(out, len, words ? "Chance of rain %d%%" : "RAIN %d%%", peak);
+  } else {
+    snprintf(out, len, words ? "No rain next %dh" : "DRY %dH", n);
+  }
+}
+
+// Moon phase: 0 new, 0.25 first quarter (right half lit), 0.5 full, 0.75 last quarter.
+void drawMoon(int cx, int cy, int r, float p) {
+  u8g2.drawCircle(cx, cy, r);
+  if (p < 0) return;
+  float k = cosf(2 * PI * p);
+  for (int dy = -r; dy <= r; dy++) {
+    float w = sqrtf((float)(r * r - dy * dy));
+    float a = p <= 0.5f ? w * k : -w;
+    float b = p <= 0.5f ? w : -w * k;
+    for (int dx = (int)ceilf(a); dx <= (int)floorf(b); dx++) u8g2.drawPixel(cx + dx, cy + dy);
+  }
+}
+
+Marquee g_alertMarquee;
 
 }  // namespace
 
@@ -328,7 +486,7 @@ void drawPortal(const SysStatus& s, int clients, const char* savedSsid) {
   u8g2.sendBuffer();
 }
 
-void drawClock(const SysStatus& s) {
+void drawClock(const SysStatus& s, int face) {
   // Local time = UTC from NTP + offset reported by the weather/IP service.
   struct timeval tv;
   gettimeofday(&tv, nullptr);
@@ -353,6 +511,9 @@ void drawClock(const SysStatus& s) {
   u8g2.clearBuffer();
 
   // ---- left: time, seconds, AM/PM, date
+  if (face == 1) {
+    drawFlipTime(t, colonOn);
+  } else {
   // Positions come from the full "h:mm" string so the blinking colon never shifts anything.
   int x = TIME_RIGHT - textWidth(vfd_xl, hhmm);
   x = drawText(vfd_xl, x, 35, hh);
@@ -363,8 +524,29 @@ void drawClock(const SysStatus& s) {
 
   drawText(vfd_m, TIME_RIGHT + 7, 17, ss);
   drawText(vfd_s, TIME_RIGHT + 7, 35, t.tm_hour < 12 ? "AM" : "PM");
+  }
   drawText(vfd_s, 4, 46, date);
-  wifiGlyph(113, 46, s.wifiConnected);
+  // Next sunrise or sunset, right-aligned under the seconds. The WiFi icon takes
+  // this spot only when WiFi is down (the banner on the right explains it).
+  if (!s.wifiConnected) {
+    wifiGlyph(113, 46, false);
+  } else if (wx.valid && wx.sunrise && wx.sunset) {
+    time_t nowUtc = tv.tv_sec;
+    bool setNext = nowUtc >= wx.sunrise && nowUtc < wx.sunset;
+    time_t when = setNext ? wx.sunset : (nowUtc < wx.sunrise ? wx.sunrise : wx.sunriseTomorrow);
+    if (when) {
+      time_t lt = when + s.utcOffset;
+      struct tm st;
+      gmtime_r(&lt, &st);
+      int sh = st.tm_hour % 12;
+      char sun[16];
+      snprintf(sun, sizeof(sun), "%s %d:%02d%c", setNext ? "SET" : "RISE", sh ? sh : 12, st.tm_min,
+               st.tm_hour < 12 ? 'A' : 'P');
+      int sunX = 120 - textWidth(vfd_s, sun);
+      drawText(vfd_s, sunX, 46, sun);
+      u8g2.drawXBM(sunX - 11, 41, 9, 5, icon_sun_horizon);
+    }
+  }
   dottedVLine(DIVIDER_X, 3, 47);
 
   // ---- right, top row: conditions now
@@ -392,10 +574,24 @@ void drawClock(const SysStatus& s) {
   drawText(vfd_s, hx + 7, 8, hi);
   arrowGlyph(hx, 15, false);
   drawText(vfd_s, hx + 7, 18, lo);
-  u8g2.drawXBM(206, 2, 5, 7, icon_drop_small);
-  drawText(vfd_s, 214, 8, hum);
-  u8g2.drawXBM(205, 14, 7, 5, icon_wind_small);
-  drawText(vfd_s, 214, 18, wind);
+  u8g2.drawXBM(201, 2, 5, 7, icon_drop_small);
+  drawText(vfd_s, 209, 8, hum);
+  u8g2.drawXBM(200, 14, 7, 5, icon_wind_small);
+  drawText(vfd_s, 209, 18, wind);
+
+  // Air quality: US AQI from PM2.5, highlighted above 100 (unhealthy for sensitive groups).
+  drawTextRight(vfd_s, W - 2, 8, "AQI");
+  char aq[6] = "--";
+  if (s.aqi >= 0) snprintf(aq, sizeof(aq), "%d", s.aqi);
+  int aqW = textWidth(vfd_s, aq);
+  if (s.aqi > 100) {
+    u8g2.drawBox(W - 4 - aqW, 12, aqW + 4, 8);
+    u8g2.setDrawColor(0);
+    drawText(vfd_s, W - 2 - aqW, 18, aq);
+    u8g2.setDrawColor(1);
+  } else {
+    drawText(vfd_s, W - 2 - aqW, 18, aq);
+  }
 
   // ---- right, bottom: next 12 hours, or a status banner when that can't be trusted
   String banner;
@@ -452,6 +648,255 @@ void drawClock(const SysStatus& s) {
     drawTextRight(vfd_s, W - 2, 49, lbl);
   }
 
+  u8g2.sendBuffer();
+}
+
+// ---------------------------------------------------------------- next 12 hours
+
+void drawHourly(const SysStatus& s) {
+  Now now = localNow(s);
+  const Weather& wx = s.weather;
+  char rain[16];
+  rainSummary(wx, s.utcOffset, rain, sizeof(rain));
+  u8g2.clearBuffer();
+  miniClockColumn(now, "HOURLY", rain);
+
+  const int x0 = COL_DIV + 3, colW = 25;
+  int n = min<int>(wx.hourCount, (W - x0) / colW);
+  for (int i = 0; i < n; i++) {
+    int cx = x0 + colW * i + colW / 2;
+    char lbl[6];
+    if (i == 0) {
+      u8g2.drawBox(cx - colW / 2, 0, colW, 8);
+      u8g2.setDrawColor(0);
+      drawTextCenter(vfd_s, cx, 6, "NOW");
+      u8g2.setDrawColor(1);
+    } else {
+      hourLabel(wx.hourStart + i * 3600, s.utcOffset, lbl, sizeof(lbl));
+      drawTextCenter(vfd_s, cx, 6, lbl);
+    }
+    drawIcon9(wx.hourIcon[i], cx - 4, 10);
+    snprintf(lbl, sizeof(lbl), "%d", wx.hourTempF[i]);
+    drawTextCenter(vfd_m, cx, 36, lbl);
+    int bh = (wx.hourPop[i] * 6 + 50) / 100;  // rain chance, up to 6 px
+    if (wx.hourPop[i] >= 10 && bh == 0) bh = 1;
+    if (bh) u8g2.drawBox(cx - 4, 44 - bh, 8, bh);
+    if (wx.hourPop[i] >= 30) {
+      snprintf(lbl, sizeof(lbl), "%d", wx.hourPop[i]);
+      drawTextCenter(vfd_s, cx, 50, lbl);
+    }
+  }
+  u8g2.sendBuffer();
+}
+
+// ---------------------------------------------------------------- week ahead
+
+void drawWeek(const SysStatus& s) {
+  Now now = localNow(s);
+  const Weather& wx = s.weather;
+  int n = wx.dayCount;
+  int tmin = 999, tmax = -999, coldest = 0;
+  for (int i = 0; i < n; i++) {
+    tmin = min<int>(tmin, wx.dayLoF[i]);
+    tmax = max<int>(tmax, wx.dayHiF[i]);
+    if (wx.dayLoF[i] < wx.dayLoF[coldest]) coldest = i;
+  }
+  char dayName[7][4];
+  for (int i = 0; i < n; i++) {
+    time_t local = wx.dayDt[i] + s.utcOffset;
+    struct tm t;
+    gmtime_r(&local, &t);
+    strftime(dayName[i], sizeof(dayName[i]), "%a", &t);
+    for (char* p = dayName[i]; *p; p++) *p = toupper(*p);
+  }
+  char low[16] = "";
+  if (n) snprintf(low, sizeof(low), "LOW %d %s", wx.dayLoF[coldest], dayName[coldest]);
+
+  u8g2.clearBuffer();
+  miniClockColumn(now, "7 DAYS", low);
+
+  const int x0 = COL_DIV + 3, colW = (W - x0) / max(n, 1), top = 22, bot = 48;
+  int range = max(tmax - tmin, 1);
+  for (int i = 0; i < n; i++) {
+    int cx = x0 + colW * i + colW / 2;
+    if (i == 0) {
+      u8g2.drawBox(cx - colW / 2 + 1, 0, colW - 2, 8);
+      u8g2.setDrawColor(0);
+      drawTextCenter(vfd_s, cx, 6, dayName[i]);
+      u8g2.setDrawColor(1);
+    } else {
+      drawTextCenter(vfd_s, cx, 6, dayName[i]);
+    }
+    drawIcon9(wx.dayIcon[i], cx - 4, 10);
+
+    // High/low as a bar on a scale shared by the whole week.
+    int yHi = bot - (wx.dayHiF[i] - tmin) * (bot - top) / range;
+    int yLo = bot - (wx.dayLoF[i] - tmin) * (bot - top) / range;
+    if (yLo - yHi < 11) yLo = min(bot, yHi + 11);  // room for both labels
+    if (yLo - yHi < 11) yHi = yLo - 11;
+    u8g2.drawRBox(cx - 7, yHi, 3, yLo - yHi + 1, 1);
+    char t[6];
+    snprintf(t, sizeof(t), "%d", wx.dayHiF[i]);
+    drawText(vfd_s, cx - 2, yHi + 5, t);
+    snprintf(t, sizeof(t), "%d", wx.dayLoF[i]);
+    drawText(vfd_s, cx - 2, yLo + 1, t);
+  }
+  u8g2.sendBuffer();
+}
+
+// ---------------------------------------------------------------- morning briefing
+
+void drawMorning(const SysStatus& s) {
+  Now now = localNow(s);
+  const Weather& wx = s.weather;
+  u8g2.clearBuffer();
+
+  // Left: time, date, and the sun's progress along a dotted arc.
+  int x = drawSmallClock(now.t, now.colonOn, 3, 17);
+  drawText(vfd_s, x + 3, 17, now.t.tm_hour < 12 ? "AM" : "PM");
+  char date[16];
+  strftime(date, sizeof(date), "%a %b %d", &now.t);
+  for (char* p = date; *p; p++) *p = toupper(*p);
+  drawText(vfd_s, 3, 27, date);
+  const int ax0 = 5, ax1 = 64, horizon = 47, peak = 11;
+  for (int ax = ax0; ax <= ax1; ax += 2) {
+    float f = (ax - ax0) / (float)(ax1 - ax0);
+    u8g2.drawPixel(ax, horizon - (int)lroundf(peak * sinf(PI * f)));
+  }
+  u8g2.drawHLine(2, horizon + 1, 66);
+  if (wx.sunrise && wx.sunset) {
+    float f = (now.utc - wx.sunrise) / (float)(wx.sunset - wx.sunrise);
+    f = constrain(f, 0.0f, 1.0f);
+    int sx = ax0 + (int)lroundf(f * (ax1 - ax0));
+    int sy = horizon - (int)lroundf(peak * sinf(PI * f));
+    u8g2.drawDisc(sx, sy, 2);
+  }
+  dottedVLine(71, 2, 47);
+
+  // Right: greeting, temperature trend, rain, daylight.
+  const int rx = 75;
+  drawText(vfd_s, rx, 7, now.t.tm_hour < 12 ? "GOOD MORNING" : "TODAY");
+  char line[48];
+  if (wx.hourCount >= 2) {
+    // Warmest and coolest of the next hours; whichever moves more than a degree tells the story.
+    int hi = 0, lo = 0, now0 = wx.hourTempF[0];
+    for (int i = 1; i < wx.hourCount; i++) {
+      if (wx.hourTempF[i] > wx.hourTempF[hi]) hi = i;
+      if (wx.hourTempF[i] < wx.hourTempF[lo]) lo = i;
+    }
+    char when[6];
+    int target = wx.hourTempF[hi] > now0 + 1 ? hi : (wx.hourTempF[lo] < now0 - 1 ? lo : -1);
+    if (target > 0) {
+      hourLabel(wx.hourStart + target * 3600, s.utcOffset, when, sizeof(when));
+      snprintf(line, sizeof(line), "%d" VFD_DEG " now, %d" VFD_DEG " by %sM", now0, wx.hourTempF[target], when);
+      if (textWidth(vfd_l, line) > W - rx - 15) {
+        snprintf(line, sizeof(line), "%d" VFD_DEG ", %d" VFD_DEG " by %sM", now0, wx.hourTempF[target], when);
+      }
+    } else {
+      snprintf(line, sizeof(line), "Steady around %d" VFD_DEG, now0);
+    }
+  } else {
+    snprintf(line, sizeof(line), "%.0f" VFD_DEG " now", wx.tempF);
+  }
+  drawIcon9(wx.hourCount ? wx.hourIcon[0] : WX_NONE, rx, 12);
+  drawText(vfd_l, rx + 13, 22, line);
+
+  char rain[32];
+  rainSummary(wx, s.utcOffset, rain, sizeof(rain), true);
+  bool wet = strncmp(rain, "No rain", 7) != 0;
+  drawIcon9(wet ? WX_RAIN : WX_CLEAR, rx, 27);
+  drawText(vfd_l, rx + 13, 37, rain);
+
+  if (wx.sunrise && wx.sunset) {
+    char set[8];
+    shortTime(wx.sunset, s.utcOffset, set, sizeof(set));
+    long mins = (wx.sunset - wx.sunrise) / 60;
+    snprintf(line, sizeof(line), "SUNSET %s  %ldH %ldM OF DAYLIGHT", set, mins / 60, mins % 60);
+    drawText(vfd_s, rx, 48, line);
+  }
+  u8g2.sendBuffer();
+}
+
+// ---------------------------------------------------------------- weather alert
+
+void drawAlert(const SysStatus& s) {
+  Now now = localNow(s);
+  const Weather& wx = s.weather;
+  u8g2.clearBuffer();
+
+  // Lit banner with the event name and when it ends.
+  u8g2.drawBox(0, 0, W, 11);
+  u8g2.setDrawColor(0);
+  char until[24] = "";
+  if (wx.alertEnd) {
+    char tm[8], day[4];
+    shortTime(wx.alertEnd, s.utcOffset, tm, sizeof(tm));
+    time_t local = wx.alertEnd + s.utcOffset;
+    struct tm et;
+    gmtime_r(&local, &et);
+    strftime(day, sizeof(day), "%a", &et);
+    for (char* p = day; *p; p++) *p = toupper(*p);
+    snprintf(until, sizeof(until), "UNTIL %s %s", tm, day);
+  }
+  int untilX = W - 3 - textWidth(vfd_s, until);
+  drawText(vfd_s, untilX, 8, until);
+  String event = String("! ") + wx.alertEvent;
+  event.toUpperCase();
+  u8g2.setClipWindow(0, 0, untilX - 6, 11);
+  drawText(vfd_s, 3, 8, event.c_str());
+  u8g2.setMaxClipWindow();
+  u8g2.setDrawColor(1);
+
+  // Left: the time. Right: the alert text scrolling, and who issued it.
+  drawSmallClock(now.t, now.colonOn, 3, 33);
+  char date[16];
+  strftime(date, sizeof(date), "%a %b %d", &now.t);
+  for (char* p = date; *p; p++) *p = toupper(*p);
+  drawText(vfd_s, 3, 45, date);
+  dottedVLine(COL_DIV + 4, 14, 47);
+
+  const int rx = COL_DIV + 9;
+  g_alertMarquee.draw(vfd_l, String(wx.alertText[0] ? wx.alertText : wx.alertEvent), rx, W - 2, 31);
+  String sender = wx.alertSender;
+  sender.toUpperCase();
+  drawText(vfd_s, rx, 46, sender.c_str());
+  if (wx.alertCount > 1) {
+    char c[8];
+    snprintf(c, sizeof(c), "1/%d", wx.alertCount);
+    drawTextRight(vfd_s, W - 2, 46, c);
+  }
+  u8g2.sendBuffer();
+}
+
+// ---------------------------------------------------------------- night
+
+void drawNight(const SysStatus& s) {
+  Now now = localNow(s);
+  const Weather& wx = s.weather;
+  // Drift a pixel or two each minute so nothing burns into the phosphor.
+  long minute = now.utc / 60;
+  int dx = (int)(minute % 5) - 2, dy = (int)((minute / 5) % 3) - 1;
+
+  u8g2.clearBuffer();
+  char hhmm[6];
+  int h = now.t.tm_hour % 12;
+  snprintf(hhmm, sizeof(hhmm), "%d:%02d", h ? h : 12, now.t.tm_min);
+  drawTextCenter(vfd_xl, 118 + dx, 35 + dy, hhmm);  // steady colon: no blinking at night
+
+  char line[40] = "";
+  int low = 999;
+  for (int i = 0; i < wx.hourCount; i++) low = min<int>(low, wx.hourTempF[i]);
+  time_t rise = now.utc < wx.sunrise ? wx.sunrise : wx.sunriseTomorrow;
+  char riseStr[8] = "";
+  if (rise) shortTime(rise, s.utcOffset, riseStr, sizeof(riseStr));
+  if (wx.valid && low != 999) {
+    snprintf(line, sizeof(line), "LOW %d   RISE %s", low, riseStr);
+  } else if (riseStr[0]) {
+    snprintf(line, sizeof(line), "RISE %s", riseStr);
+  }
+  drawTextCenter(vfd_s, 118 + dx, 47 + dy, line);
+
+  if (wx.moonPhase >= 0) drawMoon(236 + dx, 18 + dy, 8, wx.moonPhase);
   u8g2.sendBuffer();
 }
 

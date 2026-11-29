@@ -56,6 +56,30 @@ bool getJson(const String& url, JsonDocument& doc, const JsonDocument* filter, c
 
 float cToF(float c) { return c * 9.0f / 5.0f + 32.0f; }
 
+// OpenWeatherMap icon code ("01d", "10n", ...) -> WxIcon | WX_NIGHT.
+uint8_t iconFromCode(const char* code) {
+  if (!code || strlen(code) < 3) return WX_NONE;
+  int n = atoi(code);
+  uint8_t icon = n == 1 ? WX_CLEAR : n == 2 ? WX_PARTLY : (n == 3 || n == 4) ? WX_CLOUD
+               : (n == 9 || n == 10) ? WX_RAIN : n == 11 ? WX_STORM : n == 13 ? WX_SNOW
+               : n == 50 ? WX_FOG : WX_CLOUD;
+  return icon | (code[2] == 'n' ? WX_NIGHT : 0);
+}
+
+// US EPA AQI for a PM2.5 concentration (ug/m3), 2024 breakpoints.
+int usAqiFromPm25(float c) {
+  struct Band { float cLo, cHi; int iLo, iHi; };
+  static const Band bands[] = {
+      {0.0f, 9.0f, 0, 50},        {9.1f, 35.4f, 51, 100},     {35.5f, 55.4f, 101, 150},
+      {55.5f, 125.4f, 151, 200},  {125.5f, 225.4f, 201, 300}, {225.5f, 325.4f, 301, 500},
+  };
+  c = floorf(c * 10) / 10;  // EPA truncates to one decimal
+  for (const Band& b : bands) {
+    if (c <= b.cHi) return lroundf((b.iHi - b.iLo) / (b.cHi - b.cLo) * (max(c, b.cLo) - b.cLo) + b.iLo);
+  }
+  return 500;
+}
+
 }  // namespace
 
 namespace services {
@@ -127,15 +151,24 @@ bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long&
   day["summary"] = true;
   day["sunrise"] = true;
   day["sunset"] = true;
+  day["dt"] = true;
+  day["moon_phase"] = true;
+  day["weather"][0]["icon"] = true;
   JsonObject hour = filter["hourly"][0].to<JsonObject>();
   hour["dt"] = true;
   hour["temp"] = true;
   hour["pop"] = true;
+  hour["weather"][0]["icon"] = true;
+  JsonObject alert = filter["alerts"][0].to<JsonObject>();
+  alert["event"] = true;
+  alert["sender_name"] = true;
+  alert["end"] = true;
+  alert["description"] = true;
 
   char url[256];
   snprintf(url, sizeof(url),
            "http://api.openweathermap.org/data/3.0/onecall?lat=%.4f&lon=%.4f"
-           "&exclude=minutely,alerts&units=metric&appid=%s",
+           "&exclude=minutely&units=metric&appid=%s",
            loc.lat, loc.lon, apiKey.c_str());
 
   JsonDocument doc;
@@ -164,17 +197,59 @@ bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long&
   strlcpy(w.summary, today["summary"] | "", sizeof(w.summary));
   w.sunrise = current["sunrise"] | (today["sunrise"] | 0L);
   w.sunset = current["sunset"] | (today["sunset"] | 0L);
+  w.sunriseTomorrow = doc["daily"][1]["sunrise"] | 0L;
   JsonArray hourly = doc["hourly"];
   w.hourStart = hourly[0]["dt"] | 0L;
   for (JsonObject h : hourly) {
     if (w.hourCount >= Weather::HOURS) break;
     w.hourTempF[w.hourCount] = lroundf(cToF(h["temp"] | 0.0f));
     w.hourPop[w.hourCount] = constrain(lroundf((h["pop"] | 0.0f) * 100), 0, 100);
+    w.hourIcon[w.hourCount] = iconFromCode(h["weather"][0]["icon"]);
     w.hourCount++;
+  }
+  for (JsonObject d : doc["daily"].as<JsonArray>()) {
+    if (w.dayCount >= Weather::DAYS) break;
+    w.dayDt[w.dayCount] = d["dt"] | 0L;
+    w.dayHiF[w.dayCount] = lroundf(cToF(d["temp"]["max"] | 0.0f));
+    w.dayLoF[w.dayCount] = lroundf(cToF(d["temp"]["min"] | 0.0f));
+    w.dayIcon[w.dayCount] = iconFromCode(d["weather"][0]["icon"]) & ~WX_NIGHT;
+    w.dayCount++;
+  }
+  w.moonPhase = today["moon_phase"] | -1.0f;
+
+  JsonArray alerts = doc["alerts"];
+  w.alertCount = alerts.size();
+  if (w.alertCount) {
+    JsonObject a = alerts[0];
+    strlcpy(w.alertEvent, a["event"] | "Weather alert", sizeof(w.alertEvent));
+    strlcpy(w.alertSender, a["sender_name"] | "", sizeof(w.alertSender));
+    strlcpy(w.alertText, a["description"] | "", sizeof(w.alertText));
+    for (char* p = w.alertText; *p; p++) {
+      if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    }
+    w.alertEnd = a["end"] | 0L;
   }
   out = w;
 
   if (doc["timezone_offset"].is<long>()) utcOffset = doc["timezone_offset"];
+  return true;
+}
+
+bool fetchAirQuality(const Location& loc, const String& apiKey, int& aqi, float& pm25, char* err, size_t errLen) {
+  char url[200];
+  snprintf(url, sizeof(url), "http://api.openweathermap.org/data/2.5/air_pollution?lat=%.4f&lon=%.4f&appid=%s",
+           loc.lat, loc.lon, apiKey.c_str());
+  JsonDocument filter;
+  filter["list"][0]["components"]["pm2_5"] = true;
+  JsonDocument doc;
+  if (!getJson(url, doc, &filter, err, errLen)) return false;
+  JsonVariant v = doc["list"][0]["components"]["pm2_5"];
+  if (!v.is<float>()) {
+    snprintf(err, errLen, "No PM2.5 reading");
+    return false;
+  }
+  pm25 = v.as<float>();
+  aqi = usAqiFromPm25(pm25);
   return true;
 }
 

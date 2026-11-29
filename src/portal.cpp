@@ -16,6 +16,21 @@ bool dnsRunning = false;
 Settings g_current;
 uint32_t g_restartAt = 0;
 
+// Minute of day <-> "HH:MM" for <input type=time>.
+String hhmm(int m) {
+  char b[6];
+  snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60);
+  return b;
+}
+
+int parseHhmm(const String& v, int fallback) {
+  int c = v.indexOf(':');
+  if (c < 1) return fallback;
+  int h = v.substring(0, c).toInt(), m = v.substring(c + 1).toInt();
+  if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+  return h * 60 + m;
+}
+
 String esc(const String& in) {
   String out;
   out.reserve(in.length() + 8);
@@ -95,6 +110,15 @@ void handleRoot() {
   h += "<label>Sunset offset (minutes)</label><input name='sunset' type='number' min='-720' max='720' value='" +
        String(g_current.sunsetOffsetMin) + "'>";
   h += "<small>Positive delays the change, negative makes it happen earlier.</small>";
+  h += "<h2>Clock</h2><label>Style</label><select name='face' style='width:100%;padding:8px;font-size:1em;"
+       "background:#222;color:#eee;border:1px solid #444;border-radius:4px'>";
+  h += String("<option value='0'") + (g_current.clockFace == 0 ? " selected" : "") + ">Geometric</option>";
+  h += String("<option value='1'") + (g_current.clockFace == 1 ? " selected" : "") + ">Flip cards</option></select>";
+  h += "<label>Night screen from</label><input name='nightStart' type='time' value='" +
+       hhmm(g_current.nightStartMin) + "'>";
+  h += "<label>Night screen until</label><input name='nightEnd' type='time' value='" + hhmm(g_current.nightEndMin) +
+       "'><small>Between these times only a dim clock shows. The morning briefing rotates in for 3 hours "
+       "after.</small>";
   h += "<button type='submit'>Save and restart</button></form>";
 
   h += "<h2>Status</h2><table>";
@@ -131,6 +155,9 @@ void handleSave() {
   n.nightBrightness = config::clampBrightness(server.arg("night").toInt());
   n.sunriseOffsetMin = config::clampOffsetMinutes(server.arg("sunrise").toInt());
   n.sunsetOffsetMin = config::clampOffsetMinutes(server.arg("sunset").toInt());
+  if (server.hasArg("face")) n.clockFace = constrain(server.arg("face").toInt(), 0, 1);
+  n.nightStartMin = parseHhmm(server.arg("nightStart"), n.nightStartMin);
+  n.nightEndMin = parseHhmm(server.arg("nightEnd"), n.nightEndMin);
 
   if (n.ssid.isEmpty()) {
     server.send(400, "text/plain", "Network name is required");

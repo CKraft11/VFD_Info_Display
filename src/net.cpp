@@ -15,6 +15,8 @@ constexpr uint32_t INTERNET_RETRY_MS = 10000;
 constexpr uint32_t NTP_TIMEOUT_MS = 20000;
 constexpr uint32_t WEATHER_INTERVAL_MS = 120000;
 constexpr uint32_t WEATHER_RETRY_MS = 30000;
+constexpr uint32_t AIR_INTERVAL_MS = 15 * 60000;  // the source updates hourly
+constexpr uint32_t AIR_RETRY_MS = 2 * 60000;
 constexpr time_t MIN_VALID_EPOCH = 1700000000;  // Nov 2023: anything earlier means "not synced"
 
 Settings g_settings;
@@ -410,6 +412,24 @@ bool updateWeather(bool showProgress) {
   return ok;
 }
 
+// Returns true on success. Failures only log: the AQI just shows "--".
+bool updateAir() {
+  if (g_settings.apiKey.isEmpty() || !g_location.valid) return false;
+  int aqi = -1;
+  float pm25 = -1;
+  char err[48] = "";
+  if (!services::fetchAirQuality(g_location, g_settings.apiKey, aqi, pm25, err, sizeof(err))) {
+    Serial.printf("[air] failed: %s\n", err);
+    return false;
+  }
+  status::update([&](SysStatus& s) {
+    s.aqi = aqi;
+    s.pm25 = pm25;
+  });
+  Serial.printf("[air] PM2.5 %.1f ug/m3 -> AQI %d\n", pm25, aqi);
+  return true;
+}
+
 void bootWeather() {
   status::setStep(Step::Weather, StepState::Active);
   if (g_settings.apiKey.isEmpty()) {
@@ -432,6 +452,8 @@ void bootWeather() {
 void runForever() {
   uint32_t lastWeatherAttempt = millis();
   bool lastWeatherOk = status::snapshot().weather.valid;
+  uint32_t lastAirAttempt = millis();
+  bool lastAirOk = status::snapshot().aqi >= 0;
   uint32_t wifiLostAt = 0;
   uint32_t lastReconnect = 0;
 
@@ -476,6 +498,12 @@ void runForever() {
       lastWeatherAttempt = millis();
       lastWeatherOk = updateWeather(false);
     }
+
+    uint32_t airInterval = lastAirOk ? AIR_INTERVAL_MS : AIR_RETRY_MS;
+    if (!g_settings.apiKey.isEmpty() && millis() - lastAirAttempt >= airInterval) {
+      lastAirAttempt = millis();
+      lastAirOk = updateAir();
+    }
   }
 }
 
@@ -511,6 +539,7 @@ void netTask(void*) {
   syncTime();
   resolveLocation();
   bootWeather();
+  updateAir();
 
   status::setMessage("Ready", "Settings: http://%s/", WiFi.localIP().toString().c_str());
   status::update([](SysStatus& s) { s.mode = Mode::Running; });

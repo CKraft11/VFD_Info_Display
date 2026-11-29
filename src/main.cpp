@@ -5,6 +5,8 @@
 //     calls live there, and it reports progress through `status`.
 //   - Arduino loop (this file): web settings page and drawing. Never blocks, so
 //     the display keeps animating and the clock keeps ticking during network work.
+//
+// There are no buttons: which screen shows is decided by the time of day (see pickScene).
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -22,7 +24,13 @@ constexpr uint32_t READY_SCREEN_MS = 2500;
 constexpr uint32_t SCREENSAVER_MS = 20000;
 constexpr uint32_t LIFE_STEP_MS = 120;
 constexpr int SCREENSAVER_EVERY_MIN = 10;
+constexpr int INTERLUDE_START_SEC = 30;  // each minute, a forecast screen replaces home...
+constexpr int INTERLUDE_LEN_SEC = 10;    // ...for this long
+constexpr int MORNING_WINDOW_MIN = 180;  // morning briefing rotates in for 3 h after night ends
+constexpr uint32_t FORCED_SCENE_MS = 60000;
 constexpr uint8_t MIN_BOOT_BRIGHTNESS = 20;
+
+enum class Scene : uint8_t { Home, Hourly, Week, Morning, Alert, Night, Count };
 
 Settings g_settings;
 uint32_t g_readyUntil = 0;
@@ -32,9 +40,18 @@ bool g_saverActive = false;
 uint32_t g_saverStart = 0, g_saverLastStep = 0;
 int g_saverLastSlot = -1;
 
+int g_forcedScene = -1;  // debug: USB '1'..'6' pins a scene for a minute
+uint32_t g_forcedAt = 0;
+
 int mod86400(long v) {
   v %= 86400;
   return v < 0 ? v + 86400 : v;
+}
+
+// Is minute-of-day m inside [start, end)? The range may wrap past midnight.
+bool inWindow(int m, int start, int end) {
+  if (start == end) return false;
+  return start < end ? (m >= start && m < end) : (m >= start || m < end);
 }
 
 // Day/night brightness from today's sunrise/sunset (compared as time of day, so
@@ -55,6 +72,36 @@ uint8_t targetBrightness(const SysStatus& s) {
     day = t >= rise || t < set;
   }
   return day ? g_settings.dayBrightness : g_settings.nightBrightness;
+}
+
+// Which screen to show now:
+//   - night hours: the night screen only
+//   - otherwise home, with a 10 s interlude each minute cycling through the
+//     forecast screens (plus the morning briefing after night ends, and any alert)
+Scene pickScene(const SysStatus& s) {
+  if (g_forcedScene >= 0) {
+    if (millis() - g_forcedAt < FORCED_SCENE_MS) return (Scene)g_forcedScene;
+    g_forcedScene = -1;
+  }
+  time_t local = time(nullptr) + s.utcOffset;
+  struct tm t;
+  gmtime_r(&local, &t);
+  int m = t.tm_hour * 60 + t.tm_min;
+  if (inWindow(m, g_settings.nightStartMin, g_settings.nightEndMin)) return Scene::Night;
+
+  const Weather& wx = s.weather;
+  if (wx.valid && t.tm_sec >= INTERLUDE_START_SEC && t.tm_sec < INTERLUDE_START_SEC + INTERLUDE_LEN_SEC) {
+    Scene list[4];
+    int n = 0;
+    if (wx.alertCount) list[n++] = Scene::Alert;
+    if (inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + MORNING_WINDOW_MIN) % 1440)) {
+      list[n++] = Scene::Morning;
+    }
+    if (wx.hourCount >= 2) list[n++] = Scene::Hourly;
+    if (wx.dayCount >= 2) list[n++] = Scene::Week;
+    if (n) return list[(local / 60) % n];
+  }
+  return Scene::Home;
 }
 
 // Run the screensaver for 20 s at every 10-minute mark.
@@ -84,6 +131,51 @@ bool screensaverTick(const SysStatus& s) {
     return true;
   }
   return false;
+}
+
+// Debug: put a clearly-labelled sample alert in place so the alert screen can be checked.
+void toggleDemoAlert() {
+  status::update([](SysStatus& s) {
+    Weather& w = s.weather;
+    if (w.alertCount && strcmp(w.alertSender, "VFD CLOCK (DEMO)") == 0) {
+      w.alertCount = 0;
+      Serial.println("[ui] demo alert off");
+      return;
+    }
+    w.alertCount = 1;
+    strlcpy(w.alertEvent, "Demo Alert", sizeof(w.alertEvent));
+    strlcpy(w.alertSender, "VFD CLOCK (DEMO)", sizeof(w.alertSender));
+    strlcpy(w.alertText, "This is a test of the alert screen. Real alerts come from the weather service.",
+            sizeof(w.alertText));
+    w.alertEnd = time(nullptr) + 3 * 3600;
+    Serial.println("[ui] demo alert on (cleared by the next weather update, or 'a' again)");
+  });
+}
+
+// USB debug console:
+//   s  dump the current frame (PBM)      f  switch clock face (saved)
+//   1-6 show home/hourly/week/morning/alert/night for a minute, 0 back to automatic
+//   a  toggle a sample alert
+void handleSerial() {
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 's') display::screenshot(Serial);
+    if (c == 'f') {
+      g_settings.clockFace = (g_settings.clockFace + 1) % 2;
+      config::save(g_settings);
+      Serial.printf("[ui] clock face %d\n", g_settings.clockFace);
+    }
+    if (c >= '1' && c <= '6') {
+      g_forcedScene = c - '1';
+      g_forcedAt = millis();
+      Serial.printf("[ui] showing scene %d for a minute\n", g_forcedScene);
+    }
+    if (c == '0') {
+      g_forcedScene = -1;
+      Serial.println("[ui] automatic scenes");
+    }
+    if (c == 'a') toggleDemoAlert();
+  }
 }
 
 }  // namespace
@@ -121,11 +213,7 @@ void setup() {
 
 void loop() {
   portal::loop();
-
-  // USB debug console: 's' dumps the frame currently on the display.
-  while (Serial.available()) {
-    if (Serial.read() == 's') display::screenshot(Serial);
-  }
+  handleSerial();
 
   if (portal::restartRequested()) {
     display::drawNotice("Settings saved", "Restarting...");
@@ -144,7 +232,7 @@ void loop() {
       display::drawPortal(s, WiFi.softAPgetStationNum(), g_settings.ssid.c_str());
       break;
 
-    case Mode::Running:
+    case Mode::Running: {
       if (!g_wasRunning) {
         g_wasRunning = true;
         g_readyUntil = millis() + READY_SCREEN_MS;
@@ -153,9 +241,23 @@ void loop() {
         display::drawBoot(s);  // "Ready - Settings: http://<ip>/"
         break;
       }
-      display::setBrightness(targetBrightness(s));
-      if (!screensaverTick(s)) display::drawClock(s);
+      Scene scene = pickScene(s);
+      display::setBrightness(scene == Scene::Night ? g_settings.nightBrightness : targetBrightness(s));
+      if (scene == Scene::Night) {
+        g_saverActive = false;  // no Game of Life lighting up the room at night
+        display::drawNight(s);
+        break;
+      }
+      if (scene == Scene::Home && screensaverTick(s)) break;
+      switch (scene) {
+        case Scene::Hourly: display::drawHourly(s); break;
+        case Scene::Week: display::drawWeek(s); break;
+        case Scene::Morning: display::drawMorning(s); break;
+        case Scene::Alert: display::drawAlert(s); break;
+        default: display::drawClock(s, g_settings.clockFace); break;
+      }
       break;
+    }
   }
 
   delay(20);
