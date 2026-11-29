@@ -17,6 +17,11 @@ constexpr uint32_t WEATHER_INTERVAL_MS = 120000;
 constexpr uint32_t WEATHER_RETRY_MS = 30000;
 constexpr uint32_t AIR_INTERVAL_MS = 15 * 60000;  // the source updates hourly
 constexpr uint32_t AIR_RETRY_MS = 2 * 60000;
+constexpr uint32_t QUAKE_INTERVAL_MS = 10 * 60000;
+constexpr uint32_t QUAKE_RETRY_MS = 3 * 60000;
+constexpr float QUAKE_RADIUS_KM = 100;     // about 60 miles
+constexpr float QUAKE_MIN_MAG = 2.5;       // roughly where people start to feel them
+constexpr int QUAKE_LOOKBACK_HOURS = 48;
 constexpr time_t MIN_VALID_EPOCH = 1700000000;  // Nov 2023: anything earlier means "not synced"
 
 Settings g_settings;
@@ -433,6 +438,25 @@ bool updateAir() {
   return true;
 }
 
+// Returns true on success. Failures only log: the earthquake screen just doesn't show.
+bool updateQuakes() {
+  if (!g_location.valid) return false;
+  Quakes q;
+  char err[48] = "";
+  if (!services::fetchQuakes(g_location, QUAKE_RADIUS_KM, QUAKE_MIN_MAG, QUAKE_LOOKBACK_HOURS, q, err,
+                             sizeof(err))) {
+    Serial.printf("[quake] failed: %s\n", err);
+    return false;
+  }
+  status::update([&](SysStatus& s) { s.quakes = q; });
+  Serial.printf("[quake] %d in the last %dh within %.0f km\n", q.count, QUAKE_LOOKBACK_HOURS, QUAKE_RADIUS_KM);
+  for (int i = 0; i < q.count; i++) {
+    Serial.printf("[quake]   M%.1f %s, %.0f km away, %ld felt\n", q.q[i].mag, q.q[i].place, q.q[i].distKm,
+                  (long)q.q[i].felt);
+  }
+  return true;
+}
+
 void bootWeather() {
   status::setStep(Step::Weather, StepState::Active);
   if (g_settings.apiKey.isEmpty()) {
@@ -457,6 +481,8 @@ void runForever() {
   bool lastWeatherOk = status::snapshot().weather.valid;
   uint32_t lastAirAttempt = millis();
   bool lastAirOk = status::snapshot().aqi >= 0;
+  uint32_t lastQuakeAttempt = millis();
+  bool lastQuakeOk = status::snapshot().quakes.valid;
   uint32_t wifiLostAt = 0;
   uint32_t lastReconnect = 0;
 
@@ -507,6 +533,11 @@ void runForever() {
       lastAirAttempt = millis();
       lastAirOk = updateAir();
     }
+
+    if (millis() - lastQuakeAttempt >= (lastQuakeOk ? QUAKE_INTERVAL_MS : QUAKE_RETRY_MS)) {
+      lastQuakeAttempt = millis();
+      lastQuakeOk = updateQuakes();
+    }
   }
 }
 
@@ -543,6 +574,7 @@ void netTask(void*) {
   resolveLocation();
   bootWeather();
   updateAir();
+  updateQuakes();
 
   status::setMessage("Ready", "Settings: http://%s/", WiFi.localIP().toString().c_str());
   status::update([](SysStatus& s) { s.mode = Mode::Running; });
@@ -558,7 +590,8 @@ void begin(const Settings& settings) {
   g_location = config::loadLocation();
   if (g_location.valid) setCity(g_location.city);
   status::update([](SysStatus& s) { s.utcOffset = config::loadUtcOffset(); });
-  xTaskCreate(netTask, "net", 8192, nullptr, 1, nullptr);
+  // 16 KB: the TLS handshake for HTTPS services needs several KB of stack.
+  xTaskCreate(netTask, "net", 16384, nullptr, 1, nullptr);
 }
 
 }  // namespace net

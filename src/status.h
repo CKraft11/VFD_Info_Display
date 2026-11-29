@@ -53,6 +53,24 @@ enum class Mode : uint8_t {
   Running,  // main clock screen
 };
 
+// A recent earthquake nearby, from the USGS.
+struct Quake {
+  float mag = 0;
+  float depthKm = 0;
+  float distKm = 0;        // from us
+  int16_t bearingDeg = 0;  // direction from us to the epicentre, 0 = north
+  int32_t felt = 0;        // "Did you feel it?" reports
+  time_t time = 0;         // UTC
+  char place[56] = "";    // USGS description, e.g. "5 km SSW of Carson, CA"
+};
+
+struct Quakes {
+  static constexpr int MAX = 4;
+  bool valid = false;  // fetched at least once
+  uint8_t count = 0;   // newest first
+  Quake q[MAX];
+};
+
 struct SysStatus {
   Mode mode = Mode::Booting;
   StepState steps[STEP_COUNT] = {};
@@ -86,6 +104,8 @@ struct SysStatus {
   // Air quality (OpenWeatherMap Air Pollution API), as a US AQI computed from PM2.5.
   int16_t aqi = -1;  // -1 = unknown
   float pm25 = -1;   // ug/m3
+
+  Quakes quakes;
 };
 
 namespace status {

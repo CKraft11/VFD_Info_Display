@@ -22,4 +22,9 @@ bool fetchWeather(const Location& loc, const String& apiKey, Weather& out, long&
 // OpenWeatherMap Air Pollution API. aqi is on the US EPA 0-500 scale, from PM2.5.
 bool fetchAirQuality(const Location& loc, const String& apiKey, int& aqi, float& pm25, char* err, size_t errLen);
 
+// USGS earthquake catalogue: quakes of at least minMag within radiusKm in the last
+// lookbackHours, newest first (up to Quakes::MAX). No API key needed.
+bool fetchQuakes(const Location& loc, float radiusKm, float minMag, int lookbackHours, Quakes& out,
+                 char* err, size_t errLen);
+
 }  // namespace services

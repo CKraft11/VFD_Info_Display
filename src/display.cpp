@@ -21,6 +21,52 @@ U8G2_GP1287AI_256X50_F_4W_HW_SPI u8g2(U8G2_R2, PIN_CS, U8X8_PIN_NONE, PIN_RESET)
 
 uint8_t g_brightness = 255;
 
+// ---------------------------------------------------------------- frames
+// A frame is the screen as 256x50, 1 bit per pixel, rows of 32 bytes, MSB on the left.
+// The u8g2 buffer is vertical bytes (8 rows each) in panel orientation, and the panel
+// is mounted upside down, so screen (x, y) is panel (255 - x, 49 - y).
+
+uint8_t* g_target = nullptr;  // set by renderTo(): finished frames land here, not on the glass
+
+inline bool panelPixel(const uint8_t* buf, int x, int y) {
+  int nx = 255 - x, ny = 49 - y;
+  return (buf[(ny >> 3) * 256 + nx] >> (ny & 7)) & 1;
+}
+
+void bufferToFrame(uint8_t* frame) {
+  const uint8_t* buf = u8g2.getBufferPtr();
+  for (int y = 0; y < 50; y++) {
+    uint8_t* row = frame + y * 32;
+    for (int bx = 0; bx < 32; bx++) {
+      uint8_t v = 0;
+      for (int b = 0; b < 8; b++) v = (v << 1) | panelPixel(buf, bx * 8 + b, y);
+      row[bx] = v;
+    }
+  }
+}
+
+void frameToBuffer(const uint8_t* frame) {
+  uint8_t* buf = u8g2.getBufferPtr();
+  memset(buf, 0, 8 * u8g2.getBufferTileHeight() * u8g2.getBufferTileWidth());
+  for (int y = 0; y < 50; y++) {
+    int ny = 49 - y;
+    uint8_t* panelRow = buf + (ny >> 3) * 256;
+    uint8_t bit = 1 << (ny & 7);
+    const uint8_t* row = frame + y * 32;
+    for (int x = 0; x < 256; x++)
+      if (row[x >> 3] & (0x80 >> (x & 7))) panelRow[255 - x] |= bit;
+  }
+}
+
+// Every screen ends with this instead of sendBuffer().
+void present() {
+  if (g_target) {
+    bufferToFrame(g_target);
+  } else {
+    u8g2.sendBuffer();
+  }
+}
+
 void centered(int y, const char* text) {
   int w = u8g2.getStrWidth(text);
   u8g2.drawStr((W - w) / 2, y, text);
@@ -291,7 +337,7 @@ void lifeDraw() {
   for (int r = 0; r < LIFE_ROWS; r++)
     for (int c = 0; c < LIFE_COLS; c++)
       if (life[r][c]) u8g2.drawBox(c * CELL, r * CELL, CELL, CELL);
-  u8g2.sendBuffer();
+  present();
 }
 
 
@@ -434,7 +480,7 @@ void drawNotice(const char* title, const char* line1, const char* line2) {
   u8g2.setFont(u8g2_font_profont12_tr);
   if (line1) centered(32, line1);
   if (line2) centered(46, line2);
-  u8g2.sendBuffer();
+  present();
 }
 
 void drawBoot(const SysStatus& s) {
@@ -445,7 +491,7 @@ void drawBoot(const SysStatus& s) {
   u8g2.setFont(u8g2_font_profont12_tr);
   drawFitted(2, 29, s.detail, W - 4);
   drawStepBar(s);
-  u8g2.sendBuffer();
+  present();
 }
 
 void drawPortal(const SysStatus& s, int clients, const char* savedSsid) {
@@ -483,7 +529,7 @@ void drawPortal(const SysStatus& s, int clients, const char* savedSsid) {
     buf[0] = '\0';
   }
   drawFitted(2, 49, buf, W - 4);
-  u8g2.sendBuffer();
+  present();
 }
 
 void drawClock(const SysStatus& s, int face) {
@@ -648,7 +694,7 @@ void drawClock(const SysStatus& s, int face) {
     drawTextRight(vfd_s, W - 2, 46, lbl);
   }
 
-  u8g2.sendBuffer();
+  present();
 }
 
 // ---------------------------------------------------------------- next 12 hours
@@ -661,7 +707,8 @@ void drawHourly(const SysStatus& s) {
   u8g2.clearBuffer();
   miniClockColumn(now, "HOURLY", rain);
 
-  const int x0 = COL_DIV + 3, colW = 25;
+  // 7 columns of 28 px: wide enough gaps that neighbouring temperatures read apart.
+  const int x0 = COL_DIV + 3, colW = 28;
   int n = min<int>(wx.hourCount, (W - x0) / colW);
   for (int i = 0; i < n; i++) {
     int cx = x0 + colW * i + colW / 2;
@@ -686,7 +733,7 @@ void drawHourly(const SysStatus& s) {
       drawTextCenter(vfd_s, cx, 50, lbl);
     }
   }
-  u8g2.sendBuffer();
+  present();
 }
 
 // ---------------------------------------------------------------- week ahead
@@ -741,7 +788,7 @@ void drawWeek(const SysStatus& s) {
     snprintf(t, sizeof(t), "%d", wx.dayLoF[i]);
     drawText(vfd_s, cx - 2, yLo + 1, t);
   }
-  u8g2.sendBuffer();
+  present();
 }
 
 // ---------------------------------------------------------------- morning briefing
@@ -819,7 +866,7 @@ void drawMorning(const SysStatus& s) {
   bool wet = strncmp(rain, "No rain", 7) != 0;
   drawIcon9(wet ? WX_RAIN : WX_CLEAR, rx, line2 - 11);
   drawText(vfd_l, rx + 13, line2, rain);
-  u8g2.sendBuffer();
+  present();
 }
 
 // ---------------------------------------------------------------- weather alert
@@ -870,7 +917,132 @@ void drawAlert(const SysStatus& s) {
     snprintf(c, sizeof(c), "1/%d", wx.alertCount);
     drawTextRight(vfd_s, W - 2, 46, c);
   }
-  u8g2.sendBuffer();
+  present();
+}
+
+}  // namespace display
+
+namespace {
+
+// ---------------------------------------------------------------- earthquakes
+
+Marquee g_quakeMarquee;
+
+const char* compass8(int deg) {
+  static const char* names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  return names[((deg + 22) % 360) / 45];
+}
+
+uint32_t noiseHash(uint32_t v) {
+  v ^= v >> 16;
+  v *= 0x7feb352d;
+  v ^= v >> 15;
+  v *= 0x846ca68b;
+  v ^= v >> 16;
+  return v;
+}
+
+// A seismograph trace scrolling left: background tremor, then a burst whose size
+// follows the magnitude, decaying away. The burst comes round once per sweep.
+void drawSeismogram(int x0, int x1, int mid, float mag, uint32_t ms) {
+  int amp = constrain((int)lroundf((mag - 1.0f) * 1.7f), 3, 5);
+  int period = x1 - x0 + 30;
+  int scroll = ms / 35;  // ~28 px/s
+  int prevY = mid;
+  for (int x = x0; x <= x1; x++) {
+    int k = x + scroll;
+    int ph = k % period;
+    float env = ph < 24 ? 0.0f : expf(-(ph - 24) / 20.0f);
+    float n = ((int)(noiseHash(k) % 2001) - 1000) / 1000.0f;  // -1..1
+    int y = mid + (int)lroundf(n * (0.7f + env * amp));
+    if (x > x0) u8g2.drawLine(x - 1, prevY, x, y);
+    prevY = y;
+  }
+}
+
+}  // namespace
+
+namespace display {
+
+void drawQuake(const SysStatus& s) {
+  Now now = localNow(s);
+  const Quakes& qs = s.quakes;
+  u8g2.clearBuffer();
+
+  // Several quakes: page through them across the 10 seconds this screen is up.
+  int page = qs.count > 1 ? (now.t.tm_sec % 10) * qs.count / 10 : 0;
+  const Quake* q = qs.count ? &qs.q[page] : nullptr;
+
+  // Lit banner: what, and how long ago.
+  u8g2.drawBox(0, 0, W, 11);
+  u8g2.setDrawColor(0);
+  char right[24] = "";
+  if (q) {
+    long mins = (long)(now.utc - q->time) / 60;
+    char ago[12];
+    if (mins < 1) snprintf(ago, sizeof(ago), "JUST NOW");
+    else if (mins < 60) snprintf(ago, sizeof(ago), "%ldM AGO", mins);
+    else if (mins < 48 * 60) snprintf(ago, sizeof(ago), "%ldH AGO", mins / 60);
+    else snprintf(ago, sizeof(ago), "%ldD AGO", mins / 1440);
+    if (qs.count > 1) {
+      snprintf(right, sizeof(right), "%d/%d  %s", page + 1, qs.count, ago);
+    } else {
+      snprintf(right, sizeof(right), "%s", ago);
+    }
+  }
+  drawTextRight(vfd_s, W - 3, 8, right);
+  drawText(vfd_s, 3, 8, "! EARTHQUAKE");
+  u8g2.setDrawColor(1);
+
+  // Left: the time, like the other screens.
+  drawSmallClock(now.t, now.colonOn, 3, 33);
+  char date[16];
+  strftime(date, sizeof(date), "%a %b %d", &now.t);
+  for (char* p = date; *p; p++) *p = toupper(*p);
+  drawText(vfd_s, 3, 45, date);
+  dottedVLine(COL_DIV + 4, 14, 47);
+
+  const int rx = COL_DIV + 9;
+  if (!q) {
+    drawText(vfd_l, rx, 31, "No recent quakes nearby");
+    present();
+    return;
+  }
+
+  // Magnitude, large; beside it where and when.
+  char mag[8];
+  snprintf(mag, sizeof(mag), "M%.1f", q->mag);
+  int magW = textWidth(vfd_l, mag);
+  drawText(vfd_l, rx, 28, mag);
+  int px = rx + magW + 7;
+  String place = q->place;
+  place.toUpperCase();
+  g_quakeMarquee.draw(vfd_s, place, px, W - 2, 19);
+  time_t lt = q->time + s.utcOffset;
+  struct tm qt;
+  gmtime_r(&lt, &qt);
+  char day[4], when[20], tm[8];
+  strftime(day, sizeof(day), "%a", &qt);
+  for (char* p = day; *p; p++) *p = toupper(*p);
+  shortTime(q->time, s.utcOffset, tm, sizeof(tm));
+  snprintf(when, sizeof(when), "%s %s", day, tm);
+  drawText(vfd_s, px, 28, when);
+
+  drawSeismogram(rx, W - 2, 36, q->mag, millis());
+
+  // Distance and direction from here, depth, and how many people felt it.
+  float mi = q->distKm * 0.621371f, deepMi = q->depthKm * 0.621371f;
+  char dist[24], deep[16], felt[20] = "";
+  snprintf(dist, sizeof(dist), "%.0f MI %s OF YOU", mi, compass8(q->bearingDeg));
+  if (mi < 1) snprintf(dist, sizeof(dist), "RIGHT HERE");
+  snprintf(deep, sizeof(deep), "%.0f MI DEEP", deepMi < 1 ? 1 : deepMi);
+  if (q->felt > 0) snprintf(felt, sizeof(felt), "%ld FELT IT", (long)q->felt);
+  char line[64];
+  snprintf(line, sizeof(line), "%s  %s%s%s", dist, deep, felt[0] ? "  " : "", felt);
+  if (textWidth(vfd_s, line) > W - 2 - rx) snprintf(line, sizeof(line), "%s  %s", dist, felt[0] ? felt : deep);
+  if (textWidth(vfd_s, line) > W - 2 - rx) snprintf(line, sizeof(line), "%s", dist);
+  drawText(vfd_s, rx, 48, line);
+  present();
 }
 
 // ---------------------------------------------------------------- night
@@ -902,8 +1074,17 @@ void drawNight(const SysStatus& s) {
   drawTextCenter(vfd_s, 118 + dx, 47 + dy, line);
 
   if (wx.moonPhase >= 0) drawMoon(236 + dx, 18 + dy, 8, wx.moonPhase);
+  present();
+}
+
+void renderTo(uint8_t* frame) { g_target = frame; }
+
+void showFrame(const uint8_t* frame) {
+  frameToBuffer(frame);
   u8g2.sendBuffer();
 }
+
+void grabFrame(uint8_t* frame) { bufferToFrame(frame); }
 
 void screenshot(Print& out) {
   out.println("PBM_BEGIN");
@@ -912,7 +1093,20 @@ void screenshot(Print& out) {
 }
 
 void screensaverStart() {
-  lifeRandomize();
+  // Seed from the frame on screen so the clock digits themselves come alive,
+  // with a light sprinkle of noise to keep things going.
+  const uint8_t* buf = u8g2.getBufferPtr();
+  int alive = 0;
+  for (int r = 0; r < LIFE_ROWS; r++) {
+    for (int c = 0; c < LIFE_COLS; c++) {
+      int x = c * CELL, y = r * CELL;
+      bool on = panelPixel(buf, x, y) || panelPixel(buf, x + 1, y) || panelPixel(buf, x, y + 1) ||
+                panelPixel(buf, x + 1, y + 1);
+      life[r][c] = on || random(100) < 3;
+      alive += life[r][c];
+    }
+  }
+  if (alive < 40) lifeRandomize();
   lifeDraw();
 }
 

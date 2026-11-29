@@ -3,6 +3,10 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <math.h>
+
+#include <memory>
 
 namespace {
 
@@ -27,12 +31,22 @@ void describeHttpError(int code, char* err, size_t errLen) {
 // GET url and parse the JSON body (optionally filtered) into doc.
 bool getJson(const String& url, JsonDocument& doc, const JsonDocument* filter, char* err, size_t errLen,
              int* httpCodeOut = nullptr) {
-  WiFiClient client;
+  // HTTPS for services that require it. Certificates aren't checked (there's no CA
+  // bundle on the board); only public, read-only data is fetched this way.
+  // The TLS client is large, so it lives on the heap and only when needed.
+  std::unique_ptr<WiFiClient> client;
+  if (url.startsWith("https://")) {
+    auto secure = new WiFiClientSecure();
+    secure->setInsecure();
+    client.reset(secure);
+  } else {
+    client.reset(new WiFiClient());
+  }
   HTTPClient http;
   http.setConnectTimeout(CONNECT_TIMEOUT_MS);
   http.setTimeout(READ_TIMEOUT_MS);
   http.useHTTP10(true);  // no chunked encoding, so the body can be streamed into the parser
-  if (!http.begin(client, url)) {
+  if (!http.begin(*client, url)) {
     snprintf(err, errLen, "Bad URL");
     return false;
   }
@@ -250,6 +264,51 @@ bool fetchAirQuality(const Location& loc, const String& apiKey, int& aqi, float&
   }
   pm25 = v.as<float>();
   aqi = usAqiFromPm25(pm25);
+  return true;
+}
+
+bool fetchQuakes(const Location& loc, float radiusKm, float minMag, int lookbackHours, Quakes& out,
+                 char* err, size_t errLen) {
+  time_t since = time(nullptr) - lookbackHours * 3600L;
+  struct tm t;
+  gmtime_r(&since, &t);
+  char start[24];
+  strftime(start, sizeof(start), "%Y-%m-%dT%H:%M:%S", &t);
+  char url[300];
+  snprintf(url, sizeof(url),
+           "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&latitude=%.3f&longitude=%.3f"
+           "&maxradiuskm=%.0f&minmagnitude=%.1f&starttime=%s&orderby=time&limit=%d",
+           loc.lat, loc.lon, radiusKm, minMag, start, Quakes::MAX);
+
+  JsonDocument filter;
+  JsonObject p = filter["features"][0]["properties"].to<JsonObject>();
+  for (const char* k : {"mag", "place", "time", "felt"}) p[k] = true;
+  filter["features"][0]["geometry"]["coordinates"] = true;
+  JsonDocument doc;
+  if (!getJson(url, doc, &filter, err, errLen)) return false;
+
+  Quakes q;
+  q.valid = true;
+  const float R = 6371, rad = (float)M_PI / 180;
+  float lat1 = loc.lat * rad;
+  for (JsonObject f : doc["features"].as<JsonArray>()) {
+    if (q.count >= Quakes::MAX) break;
+    Quake& e = q.q[q.count++];
+    JsonObject pr = f["properties"];
+    e.mag = pr["mag"] | 0.0f;
+    strlcpy(e.place, pr["place"] | "", sizeof(e.place));
+    e.time = (time_t)(pr["time"].as<long long>() / 1000);
+    e.felt = pr["felt"] | 0;  // null when nobody reported
+    JsonArray c = f["geometry"]["coordinates"];
+    float lon2 = (c[0] | 0.0f) * rad, lat2 = (c[1] | 0.0f) * rad;
+    e.depthKm = c[2] | 0.0f;
+    float dLat = lat2 - lat1, dLon = lon2 - loc.lon * rad;
+    float a = sinf(dLat / 2) * sinf(dLat / 2) + cosf(lat1) * cosf(lat2) * sinf(dLon / 2) * sinf(dLon / 2);
+    e.distKm = 2 * R * asinf(sqrtf(a));
+    float b = atan2f(sinf(dLon) * cosf(lat2), cosf(lat1) * sinf(lat2) - sinf(lat1) * cosf(lat2) * cosf(dLon));
+    e.bearingDeg = ((int)lroundf(b / rad) + 360) % 360;
+  }
+  out = q;
   return true;
 }
 

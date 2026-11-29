@@ -17,6 +17,7 @@
 #include "net.h"
 #include "portal.h"
 #include "status.h"
+#include "transitions.h"
 
 namespace {
 
@@ -30,7 +31,7 @@ constexpr int MORNING_WINDOW_MIN = 180;  // morning briefing rotates in for 3 h 
 constexpr uint32_t FORCED_SCENE_MS = 60000;
 constexpr uint8_t MIN_BOOT_BRIGHTNESS = 20;
 
-enum class Scene : uint8_t { Home, Hourly, Week, Morning, Alert, Night, Count };
+enum class Scene : uint8_t { Home, Hourly, Week, Morning, Alert, Night, Quake, Count };
 
 Settings g_settings;
 uint32_t g_readyUntil = 0;
@@ -40,8 +41,29 @@ bool g_saverActive = false;
 uint32_t g_saverStart = 0, g_saverLastStep = 0;
 int g_saverLastSlot = -1;
 
-int g_forcedScene = -1;  // debug: USB '1'..'6' pins a scene for a minute
+int g_forcedScene = -1;  // debug: USB '1'..'7' pins a scene for a minute
 uint32_t g_forcedAt = 0;
+
+// ---- transitions between scenes
+// Forecast interludes take turns with these, and play them in reverse on the way back.
+const fx::Effect INTERLUDE_FX[] = {fx::Effect::Push, fx::Effect::Scan, fx::Effect::Blinds, fx::Effect::Melt,
+                                   fx::Effect::Dissolve};
+constexpr int INTERLUDE_FX_COUNT = sizeof(INTERLUDE_FX) / sizeof(INTERLUDE_FX[0]);
+
+Scene g_shown = Scene::Count;  // what is on the glass (Count: nothing yet)
+struct Transition {
+  bool active = false;
+  bool frozenFrom = false;  // 'from' is a still frame (the screensaver), not a live scene
+  Scene from = Scene::Home, to = Scene::Home;
+  fx::Effect effect = fx::Effect::Push;
+  bool reverse = false;
+  uint32_t start = 0, duration = 0;
+} g_tx;
+fx::Effect g_lastInterludeFx = fx::Effect::Push;
+int g_nextInterludeFx = 0;
+int g_demoFx = -1;          // debug 't': play this effect on the next change
+uint32_t g_slowMotion = 1;  // debug 'm': stretch transitions 8x to watch them
+uint8_t g_frameA[display::FRAME_BYTES], g_frameB[display::FRAME_BYTES], g_frameOut[display::FRAME_BYTES];
 
 int mod86400(long v) {
   v %= 86400;
@@ -96,9 +118,10 @@ Scene pickScene(const SysStatus& s) {
                  inWindow(m, g_settings.nightEndMin, (g_settings.nightEndMin + MORNING_WINDOW_MIN) % 1440);
   Scene primary = morning ? Scene::Morning : Scene::Home;
   if (wx.valid && t.tm_sec >= INTERLUDE_START_SEC && t.tm_sec < INTERLUDE_START_SEC + INTERLUDE_LEN_SEC) {
-    Scene list[4];
+    Scene list[5];
     int n = 0;
     if (wx.alertCount) list[n++] = Scene::Alert;
+    if (s.quakes.count) list[n++] = Scene::Quake;
     if (morning) list[n++] = Scene::Home;
     if (wx.hourCount >= 2) list[n++] = Scene::Hourly;
     if (wx.dayCount >= 2) list[n++] = Scene::Week;
@@ -136,6 +159,78 @@ bool screensaverTick(const SysStatus& s) {
   return false;
 }
 
+void renderScene(Scene sc, const SysStatus& s) {
+  switch (sc) {
+    case Scene::Hourly: display::drawHourly(s); break;
+    case Scene::Week: display::drawWeek(s); break;
+    case Scene::Morning: display::drawMorning(s); break;
+    case Scene::Alert: display::drawAlert(s); break;
+    case Scene::Night: display::drawNight(s); break;
+    case Scene::Quake: display::drawQuake(s); break;
+    default: display::drawClock(s, g_settings.clockFace); break;
+  }
+}
+
+bool isMainScene(Scene sc) { return sc == Scene::Home || sc == Scene::Morning; }
+
+// Pick an effect that suits the moment.
+void startTransition(Scene from, Scene to, bool frozenFrom = false, int effect = -1) {
+  fx::Effect e;
+  bool reverse = false;
+  if (effect >= 0) {
+    e = (fx::Effect)effect;
+  } else if (g_demoFx >= 0) {
+    e = (fx::Effect)g_demoFx;
+    g_demoFx = -1;
+  } else if (frozenFrom) {
+    e = fx::Effect::Dissolve;  // the screensaver settles back into the clock
+  } else if (to == Scene::Night) {
+    e = fx::Effect::Crt;  // switching off for the night
+  } else if (from == Scene::Night) {
+    e = fx::Effect::Sunrise;
+  } else if (to == Scene::Quake || from == Scene::Quake) {
+    e = fx::Effect::Shake;
+  } else if (to == Scene::Alert || from == Scene::Alert) {
+    e = fx::Effect::Glitch;
+  } else if (isMainScene(to)) {
+    e = g_lastInterludeFx;  // back the way we came
+    reverse = true;
+  } else {
+    e = INTERLUDE_FX[g_nextInterludeFx];
+    g_nextInterludeFx = (g_nextInterludeFx + 1) % INTERLUDE_FX_COUNT;
+    g_lastInterludeFx = e;
+  }
+  g_tx.active = true;
+  g_tx.frozenFrom = frozenFrom;
+  g_tx.from = from;
+  g_tx.to = to;
+  g_tx.effect = e;
+  g_tx.reverse = reverse;
+  g_tx.start = millis();
+  g_tx.duration = fx::durationMs(e) * g_slowMotion;
+  Serial.printf("[ui] %s%s: scene %d -> %d\n", fx::name(e), reverse ? " (reverse)" : "", (int)from, (int)to);
+}
+
+// Draw one frame of the running transition. Returns false once it has finished.
+bool transitionTick(const SysStatus& s) {
+  float t = (millis() - g_tx.start) / (float)g_tx.duration;
+  if (t >= 1) {
+    g_tx.active = false;
+    g_shown = g_tx.to;
+    return false;
+  }
+  if (!g_tx.frozenFrom) {
+    display::renderTo(g_frameA);
+    renderScene(g_tx.from, s);
+  }
+  display::renderTo(g_frameB);
+  renderScene(g_tx.to, s);
+  display::renderTo(nullptr);
+  fx::compose(g_tx.effect, t, g_tx.reverse, g_frameA, g_frameB, g_frameOut, millis() / 45);
+  display::showFrame(g_frameOut);
+  return true;
+}
+
 // Debug: put a clearly-labelled sample alert in place so the alert screen can be checked.
 void toggleDemoAlert() {
   status::update([](SysStatus& s) {
@@ -157,8 +252,10 @@ void toggleDemoAlert() {
 
 // USB debug console:
 //   s  dump the current frame (PBM)      f  switch clock face (saved)
-//   1-6 show home/hourly/week/morning/alert/night for a minute, 0 back to automatic
+//   1-7 show home/hourly/week/morning/alert/night/earthquake for a minute, 0 back to automatic
 //   a  toggle a sample alert
+//   t  play the next transition effect (switches to hourly or week for a minute)
+//   m  slow motion on/off for transitions (8x)
 void handleSerial() {
   while (Serial.available()) {
     int c = Serial.read();
@@ -168,7 +265,7 @@ void handleSerial() {
       config::save(g_settings);
       Serial.printf("[ui] clock face %d\n", g_settings.clockFace);
     }
-    if (c >= '1' && c <= '6') {
+    if (c >= '1' && c <= '7') {
       g_forcedScene = c - '1';
       g_forcedAt = millis();
       Serial.printf("[ui] showing scene %d for a minute\n", g_forcedScene);
@@ -178,6 +275,18 @@ void handleSerial() {
       Serial.println("[ui] automatic scenes");
     }
     if (c == 'a') toggleDemoAlert();
+    if (c == 't') {
+      static int next = 0;
+      g_demoFx = next;
+      next = (next + 1) % (int)fx::Effect::Count;
+      g_forcedScene = (int)(g_shown == Scene::Hourly ? Scene::Week : Scene::Hourly);
+      g_forcedAt = millis();
+      Serial.printf("[ui] next transition: %s\n", fx::name((fx::Effect)g_demoFx));
+    }
+    if (c == 'm') {
+      g_slowMotion = g_slowMotion == 1 ? 8 : 1;
+      Serial.printf("[ui] transitions at 1/%lu speed\n", (unsigned long)g_slowMotion);
+    }
   }
 }
 
@@ -246,19 +355,37 @@ void loop() {
       }
       Scene scene = pickScene(s);
       display::setBrightness(scene == Scene::Night ? g_settings.nightBrightness : targetBrightness(s));
-      if (scene == Scene::Night) {
-        g_saverActive = false;  // no Game of Life lighting up the room at night
-        display::drawNight(s);
-        break;
+      if (scene == Scene::Night) g_saverActive = false;  // no Game of Life lighting up the room at night
+
+      // A transition runs to the end; a newer scene change waits for it.
+      if (g_tx.active && transitionTick(s)) {
+        delay(5);
+        return;
       }
-      if ((scene == Scene::Home || scene == Scene::Morning) && screensaverTick(s)) break;
-      switch (scene) {
-        case Scene::Hourly: display::drawHourly(s); break;
-        case Scene::Week: display::drawWeek(s); break;
-        case Scene::Morning: display::drawMorning(s); break;
-        case Scene::Alert: display::drawAlert(s); break;
-        default: display::drawClock(s, g_settings.clockFace); break;
+
+      if (g_saverActive) {
+        if (screensaverTick(s)) break;
+        // Screensaver just ended: settle from its last frame into the screen.
+        display::grabFrame(g_frameA);
+        startTransition(g_shown, scene, true);
+        transitionTick(s);
+        return;
       }
+      if (scene != g_shown) {
+        if (g_shown == Scene::Count) {
+          // First screen after boot: sweep in over the "Ready" screen.
+          display::grabFrame(g_frameA);
+          startTransition(scene, scene, true, (int)fx::Effect::Scan);
+          transitionTick(s);
+          return;
+        } else {
+          startTransition(g_shown, scene);
+          transitionTick(s);
+          return;
+        }
+      }
+      if (isMainScene(scene) && screensaverTick(s)) break;
+      renderScene(scene, s);
       break;
     }
   }
